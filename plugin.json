@@ -1,0 +1,12 @@
+{
+  "name": "agent-hub",
+  "displayName": "Poly Hub",
+  "version": "1.6.3",
+  "description": "按项目管理本地会话。在同一段对话里切换助手、临时提问或编排多个步骤。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Poly Hub 多端会话总控台",
+    "查看本地项目下 Codex 和 Antigravity 的最新会话进度",
+    "在 Poly Hub 中打开多 Agent 任务编排"
+  ]
+}

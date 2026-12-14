@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="poly-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0F172A"/>
+      <stop offset="1" stop-color="#090D16"/>
+    </linearGradient>
+    <radialGradient id="poly-core" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(32 32) rotate(90) scale(20)">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.65"/>
+      <stop offset="0.45" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="poly-t" x1="18" y1="10" x2="46" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#67E8F9"/>
+      <stop offset="1" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="poly-l" x1="12" y1="24" x2="29" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#34D399"/>
+      <stop offset="1" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="poly-r" x1="35" y1="24" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E879F9"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#poly-bg)" stroke="#1E293B" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="22" fill="url(#poly-core)"/>
+  <polygon points="32,10 49,19.5 32,28 15,19.5" fill="url(#poly-t)" stroke="#E0F2FE" stroke-width="1.2" stroke-linejoin="round"/>
+  <polygon points="13,24.5 29,33.5 29,52.5 13,43" fill="url(#poly-l)" stroke="#A7F3D0" stroke-width="1.2" stroke-linejoin="round"/>
+  <polygon points="51,24.5 35,33.5 35,52.5 51,43" fill="url(#poly-r)" stroke="#F5D0FE" stroke-width="1.2" stroke-linejoin="round"/>
+  <polygon points="32,27 37,32 32,37 27,32" fill="#FFFFFF"/>
+</svg>

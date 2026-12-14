@@ -1,0 +1,203 @@
+/* One input surface. Keep the working context just below a new task,
+   separate from the assistant that will receive it. */
+#new-task {
+  display:flex; align-items:flex-start; flex:1; min-height:0;
+  overflow:auto; padding:clamp(20px,5vh,56px) var(--gutter) clamp(48px,13vh,146px);
+}
+#new-task.arranging { padding-block:24px; }
+.welcome { margin:auto; width:100%; max-width:760px; min-width:0; }
+.composer {
+  container:composer / inline-size;
+  min-width:0; padding:12px;
+  background:var(--surface); border:1px solid var(--border); border-radius:21px;
+  box-shadow:0 1px 3px #161b2207,0 6px 20px #161b2207;
+  transition:border-color .14s,box-shadow .14s;
+}
+[data-theme=dark] .composer {
+  background:color-mix(in srgb,var(--surface) 51%,var(--hover));
+  box-shadow:0 3px 14px #0002;
+}
+.composer:focus-within {
+  border-color:color-mix(in srgb,var(--ink) 28%,var(--surface));
+  box-shadow:0 1px 3px #161b220b,0 6px 22px #161b220a;
+}
+.composer textarea, .composer input {
+  padding:4px; border:none; border-radius:0; outline:none;
+  background:none; display:block; box-shadow:none;
+}
+.composer textarea {
+  font-size:15px; line-height:1.62; resize:none; margin:0 0 9px;
+  field-sizing:content; padding:5px 6px; overflow-wrap:anywhere;
+}
+.composer textarea:focus-visible { box-shadow:none; }
+.composer button { font-size:12.5px; min-height:32px; border-radius:9px; }
+.new-box > textarea { min-height:80px; max-height:36vh; }
+#continue-form textarea { min-height:39px; max-height:26vh; }
+#continue-form .options, #single-target, #single-target .options { display:contents; }
+#continue-form .options select { min-width:0; }
+#single-target .option-note { display:none; }
+.entry-bar { gap:5px; flex-wrap:nowrap; }
+.entry-bar .buttons, #continue-form .reply-actions {
+  display:flex; align-items:center; justify-content:flex-end;
+  margin-left:auto; flex:none; flex-wrap:nowrap; gap:3px;
+}
+#single-target .picker {
+  flex:0 1 auto; min-height:32px; min-width:0;
+  border-radius:8px; background:transparent; color:var(--sub);
+}
+#single-target .picker:hover,.compose-place .picker:hover,.compose-place .cwd:hover { background:var(--hover); color:var(--ink); }
+#single-target .engine-picker { color:var(--ink); min-width:84px; max-width:174px; }
+:is(#single-target,#continue-form .reply-bar) .model-picker { min-width:45px; max-width:min(270px,100%); }
+:is(#single-target,#continue-form .reply-bar) .effort-picker { flex-shrink:0; max-width:144px; }
+#single-target .picker select { min-width:0; min-height:32px; }
+#new-form #ask-new, #continue-form :is(#ask-once,#collaborate) {
+  display:grid; place-items:center; color:var(--sub); font-size:17px;
+  width:30px; height:31px; min-height:30px; padding:0; flex:none;
+}
+#new-form #ask-new[aria-expanded=true],#continue-form #ask-once[aria-expanded=true] { color:var(--brand); background:var(--accent-bg); }
+#new-form [data-action=mode] { padding-inline:7px; font-size:12.5px; }
+#new-form #start, #continue-form :is(#send,#stop) {
+  display:inline-flex; align-items:center; justify-content:center; flex:none;
+  width:33px; height:33px; min-height:33px; padding:0;
+  background:var(--ink); color:var(--surface); border:none; border-radius:50%;
+  box-shadow:none; margin-left:4px;
+}
+#new-form #start:hover, #continue-form :is(#send,#stop):hover {
+  background:color-mix(in srgb,var(--ink) 80%,var(--surface)); color:var(--surface);
+}
+#continue-form #stop:not([hidden])+#send:disabled { display:none; }
+.arranging #new-form #start { width:auto; border-radius:18px; padding-inline:14px 10px; }
+#new-heading { gap:3px; padding:7px 5px 0; }
+.compose-place .picker, .compose-place .cwd {
+  font-size:12px; background:none; color:var(--sub); max-width:min(52%,360px); min-width:0;
+}
+.compose-place .picker select { min-width:0; min-height:32px; }
+.compose-place .cwd { padding:4px 8px; gap:5px; max-width:min(55%,360px); }
+.compose-place .cwd>svg:last-child { color:var(--muted); }
+#cwd-field { background:var(--soft); padding:12px 14px; border-radius:15px; }
+
+/* The two editors share the available width of each step list. */
+#steps, #co-steps { container:steps / inline-size; min-width:0; }
+.step-main.row {
+  display:grid; align-items:center; gap:4px 7px;
+  grid-template-columns:25px 62px clamp(121px,23cqw,166px) minmax(0,1fr) max-content 86px;
+}
+.step-main .picker { min-width:0; }
+.step-main .picker select {
+  width:100%; min-width:0; min-height:30px; font-size:12.5px;
+  padding:5px 23px 5px 30px; color:var(--ink);
+}
+#recipe, #co-recipe, .step-main>select, #studio :is(.co-assistant>select,#co-mode,#co-category,#co-summary) {
+  min-height:30px; min-width:0; max-width:100%;
+  border:0; font-weight:500; font-size:12.5px; line-height:1.4;
+  appearance:none; field-sizing:content;
+  padding:6px 24px 6px 9px;
+  background-color:var(--soft);
+  background-image:linear-gradient(45deg,transparent 44%,var(--muted) 44% 62%,transparent 62%),
+                   linear-gradient(-45deg,transparent 44%,var(--muted) 44% 62%,transparent 62%);
+  background-size:4px 4px; background-repeat:no-repeat;
+  background-position:right 12px center,right 9px center;
+}
+#recipe, #co-recipe { font-weight:550; margin-bottom:4px; }
+#recipe:hover, #co-recipe:hover, .step-main>select:enabled:hover,
+#studio :is(.co-assistant>select,#co-mode,#co-category,#co-summary):enabled:hover { background-color:var(--hover); }
+.step-main .routing { color:var(--sub); font-size:12px; justify-self:start; max-width:min(100%,195px); }
+.step-main span.routing, #studio #co-origin {
+  padding-inline:9px; background:none; cursor:default; opacity:1; -webkit-text-fill-color:currentColor;
+}
+#studio .step-actions, .step-actions { justify-content:flex-end; flex-wrap:nowrap; gap:1px; }
+@container steps (max-width:505px) {
+  .flow-step { padding-block:8px 5px; }
+  .step-main.row { grid-template-columns:25px 62px minmax(0,1fr) 86px; gap:3px 5px; }
+  .step-main .picker { grid-column:3/-1; }
+  .step-main .routing { grid-row:2; grid-column:2/4; max-width:calc(100% - 90px); }
+  .step-main .step-settings { grid-row:2; grid-column:3; justify-self:end; }
+  .step-actions { grid-row:2; grid-column:4; }
+  .step-panel { margin-left:30px; padding-inline:6px; }
+  .flow-step .options .picker { max-width:100%; }
+}
+@container steps (max-width:342px) {
+  .step-main .step-settings { width:28px; height:28px; }
+  .step-settings span { display:none; }
+  .step-main .routing { max-width:calc(100% - 32px); }
+}
+
+@container composer (max-width:650px) {
+  :is(#single-target,#continue-form .reply-bar) .effort-picker>svg:first-child { display:none; }
+  :is(#single-target,#continue-form .reply-bar) .effort-picker select { padding-left:7px; }
+  :is(#single-target,#continue-form .reply-bar) .picker[data-compact]::before {
+    content:attr(data-compact); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+    padding-inline:var(--caption-pad,7px 26px); font-weight:500;
+  }
+  :is(#single-target,#continue-form .reply-bar) .picker[data-compact] select {
+    position:absolute; inset:0; width:100%; height:100%; color:transparent;
+  }
+}
+@container composer (max-width:590px) {
+  .entry-bar { gap:3px; }
+  #single-target .engine-picker { max-width:122px; min-width:76px; }
+  #new-form [data-action=mode] { gap:4px; padding-inline:5px; }
+}
+@container composer (max-width:515px) {
+  #single-target .engine-picker { flex:none; width:39px; min-width:39px; }
+  #single-target .engine-picker>span { left:4px; }
+  #single-target .engine-picker>svg { right:3px; }
+  #single-target .engine-picker select { color:transparent; padding-inline:0; width:100%; }
+}
+@container composer (max-width:445px) {
+  .entry-bar { --caption-pad:4px 18px; }
+  #single-target .picker:not(.engine-picker) select { padding-inline:4px 18px; }
+  #single-target .picker:not(.engine-picker)>svg:last-child { right:3px; }
+  .entry-bar .buttons, #continue-form .reply-actions { gap:1px; }
+  #continue-form :is(#ask-once,#collaborate) { width:26px; }
+  #new-form [data-action=mode]>span { display:none; }
+}
+@container composer (max-width:365px) {
+  #continue-form :is(#ask-once,#collaborate) { width:24px; }
+  #continue-form :is(#send,#stop), #new-form #start { width:30px; height:30px; min-height:30px; margin-left:2px; }
+  .entry-bar { gap:1px; }
+  #new-form #ask-new,#compose-extra summary { width:26px; }
+  #new-form [data-action=mode] { padding-inline:4px; }
+}
+@container pane (max-width:470px) {
+  #new-task { padding-inline:12px; padding-bottom:max(26px,9vh); }
+  .composer { padding:9px; border-radius:17px; }
+  .new-box > textarea { min-height:74px; }
+  #continue-form textarea { min-height:36px; margin-bottom:5px; }
+  #new-heading { padding-inline:0; gap:1px; }
+  .compose-place .cwd { padding-inline:5px; }
+}
+@container pane (max-width:359px) {
+  #new-task, #new-form .composer { padding-inline:6px; }
+  .entry-bar { gap:0; }
+  #continue-form .reply-actions { gap:0; }
+  #continue-form .reply-bar #more-session { width:24px; }
+  #continue-form .reply-bar :is(#send,#stop) { margin-left:1px; }
+}
+@container composer (max-width:380px) {
+  .entry-bar,.reply-bar { --caption-pad:3px 14px; }
+  :is(#single-target,#continue-form .reply-bar) .picker:not(.engine-picker) select { padding-inline:var(--caption-pad); }
+  :is(#single-target,#continue-form .reply-bar) .picker:not(.engine-picker)>svg:last-child { right:0; width:11px; }
+}
+@container composer (max-width:354px) {
+  #continue-form .reply-bar,.entry-bar .buttons,#continue-form .reply-actions { gap:0; }
+  #continue-form .reply-bar .engine-picker { width:33px; min-width:33px; }
+  #continue-form .reply-bar #more-session { width:24px; }
+}
+@container composer (max-width:320px) {
+  .entry-bar,.reply-bar { --caption-pad:2px 11px; }
+  :is(#single-target,#continue-form .reply-bar) .picker:not(.engine-picker)>svg:last-child { width:10px; }
+  #single-target .engine-picker { width:33px; min-width:33px; }
+  #single-target .engine-picker>span { left:1px; }
+  #single-target .engine-picker>svg { right:0; }
+  #new-form #ask-new,#compose-extra summary,#new-form [data-action=mode] { width:24px; padding-inline:0; }
+}
+@container composer (max-width:307px) {
+  :is(#single-target,#continue-form .reply-bar) .model-picker { font-size:11.5px; }
+  .entry-bar { gap:0; }
+  #new-form #start { width:29px; margin-left:0; }
+}
+@media (max-height:530px) {
+  #new-task,#new-task.arranging { padding-block:12px; }
+  .new-box > textarea { min-height:54px; }
+}

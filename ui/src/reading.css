@@ -1,0 +1,154 @@
+/* The transcript, step results, task reports and project documents share one reading scale. */
+.prose, .doc {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-break: auto;
+  --inline-code: color-mix(in srgb, var(--ink) 6%, var(--surface));
+  --code-bg: color-mix(in srgb, var(--ink) 3.5%, var(--surface));
+}
+.prose { color: var(--ink); font-size: 15px; line-height: 1.72; }
+:is(.prose,.doc) :where(p,ul,ol,blockquote,hr,figure,.table-wrap) { margin-block: .86em; }
+:is(.prose,.doc,.user) { text-wrap-style: pretty; }
+:is(.prose,.doc) :is(p,li) { white-space: normal; }
+:is(.prose,.doc) :is(strong,b), .user strong { font-weight: 630; }
+:is(.prose,.doc) h3 {
+  margin: 1.35em 0 .45em;
+  color: var(--ink); line-height: 1.48;
+  letter-spacing: -.012em; font-size: 1.01em; font-weight: 650;
+  text-wrap: pretty;
+}
+:is(.prose,.doc) h3 + :is(p,ul,ol,.table-wrap,figure,blockquote) { margin-top: .48em; }
+:is(.prose,.doc) h3.h1 { font-size: 1.38em; }
+:is(.prose,.doc) h3.h2 { font-size: 1.2em; }
+:is(.prose,.doc) h3.h3 { font-size: 1.07em; }
+:is(.prose,.doc) hr { margin-block: 1.42em; border: none; border-top: 1px solid var(--rule); }
+:is(.prose,.doc) :is(ul,ol) { padding-inline-start: 1.55em; }
+:is(.prose,.doc) li { margin: .32em 0; padding-inline-start: .16em; }
+:is(.prose,.doc) li::marker { color: var(--sub); font-size: .94em; }
+:is(.prose,.doc) ul > li::marker { font-size: .85em; }
+:is(.prose,.doc) li :is(ul,ol) { margin: .28em 0 .53em; padding-inline-start: 1.27em; }
+:is(.prose,.doc) li > p { margin-block: .42em; }
+:is(.prose,.doc) li:last-child { margin-block-end: 0; }
+:is(.prose,.doc) blockquote {
+  margin-inline: 0; padding: .04em 0 .04em 1em; color: var(--sub);
+  border-inline-start: 3px solid color-mix(in srgb,var(--ink) 17%,var(--surface));
+}
+:is(.prose,.doc) blockquote blockquote { margin-block: .45em; }
+:is(.prose,.doc) > :first-child, :is(.prose,.doc) :is(li,blockquote) > :first-child { margin-block-start: 0; }
+:is(.prose,.doc) > :last-child, :is(.prose,.doc) :is(li,blockquote) > :last-child { margin-block-end: 0; }
+#transcript .prose > :has(+.message-actions) { margin-bottom: 0; }
+#transcript .progress {
+  min-width:0; color:var(--muted); margin:-10px 0 -14px;
+}
+#transcript .progress > summary {
+  color:inherit; width:fit-content; gap:8px; padding:4px 1px;
+  font-size:13px; line-height:1.6; font-weight:460;
+}
+#transcript .progress > summary:hover { color:var(--ink); }
+#transcript .progress > summary::-webkit-details-marker { display:none; }
+#transcript .progress[open] { margin-bottom:-5px; }
+#transcript .progress > :is(.prose,.step-list) {
+  margin:0 0 0 3px; padding:5px 8px 7px 14px; color:var(--sub);
+  border-left:1.5px solid var(--border); font-size:13.5px; line-height:1.68;
+}
+#transcript .progress > .prose { padding-right:29px; }
+#transcript .progress > .step-list { overflow-wrap:anywhere; font-size:12.5px; color:var(--muted); }
+#transcript .progress > summary + * { margin-top:5px; }
+#transcript .progress .message-actions { top:4px; bottom:auto; }
+#transcript .working { color:var(--sub); font-size:14px; }
+@container pane (max-width:540px) {
+  #transcript .progress > :is(.prose,.step-list) { padding-left:10px; }
+}
+/* Keep progress and answer spacing in sync with the transcript gap. */
+@container pane (max-width:470px) {
+  #transcript .progress { margin-block:-6px -10px; }
+}
+.check-item { list-style: none; position: relative; }
+.checkmark { position:absolute; left:-1.3em; top:.4em; width:.92em; height:.92em; border:1px solid var(--muted); border-radius:4px; }
+.checkmark[data-checked=true] { background:var(--ink); border-color:var(--ink); }
+.checkmark[data-checked=true]::after { content:""; position:absolute; left:28%; top:9%; width:30%; height:55%; border:solid var(--surface); border-width:0 1.5px 1.5px 0; transform:rotate(43deg); }
+
+/* Keep a long URL inside its sentence. Underline once, even in a table. */
+a.reference {
+  color:var(--brand); font-weight:500; cursor:pointer;
+  text-decoration:underline; text-decoration-color:color-mix(in srgb,currentColor 43%,transparent);
+  text-underline-offset:.2em; text-decoration-thickness:1px; overflow-wrap:anywhere;
+}
+a.reference:hover { text-decoration-color:currentColor; }
+a.reference:focus-visible { outline:2px solid currentColor; outline-offset:2px; border-radius:3px; }
+a.reference[aria-busy=true] { cursor:progress; opacity:.75; }
+
+/* A table can scroll independently. The page itself never needs to pan. */
+.table-wrap, .code-block pre {
+  max-width:100%; min-width:0; overflow:auto; overscroll-behavior-x:contain;
+  scrollbar-width:thin; scroll-padding-inline:var(--pinned-width,8px) 8px;
+}
+:is(.table-wrap,.code-block pre)[tabindex] {
+  --fade-left:0px; --fade-right:0px;
+  mask-image:linear-gradient(to right,transparent,#000 var(--fade-left),#000 calc(100% - var(--fade-right)),transparent);
+}
+:is(.table-wrap,.code-block pre)[data-left]:not([data-pinned]) { --fade-left:var(--edge-left,30px); }
+:is(.table-wrap,.code-block pre)[data-right] { --fade-right:var(--edge-right,30px); }
+.table-wrap[data-pinned] :is(th,td):first-child {
+  position:sticky; left:0; z-index:1; background-color:var(--surface);
+}
+.table-wrap[data-pinned][data-left] :is(th,td):first-child {
+  box-shadow:1px 0 var(--border),5px 0 7px -3px var(--surface),8px 0 12px -9px color-mix(in srgb,var(--ink) 40%,transparent);
+}
+/* The scroll affordance is measured after layout. Keep its height stable
+   so a new table never pushes a following reader away from the last line. */
+.table-wrap table {
+  width:100%; border-spacing:0; border-collapse:separate; font-size:.94em;
+  line-height:1.55; font-variant-numeric:tabular-nums;
+}
+.table-wrap :is(th,td) {
+  text-align:start; vertical-align:top; border-bottom:1px solid var(--rule);
+  padding:.66em .85em; min-width:5em; overflow-wrap:anywhere;
+}
+.table-wrap th { font-weight:610; border-color:var(--border); color:var(--ink); }
+.table-wrap .compact { white-space:nowrap; }
+.table-wrap .align-right { text-align:right; }
+.table-wrap .align-center { text-align:center; }
+.table-wrap :is(td,th):first-child { padding-inline-start:.16em; }
+.table-wrap :is(td,th):last-child { padding-inline-end:.16em; }
+.table-wrap tbody tr:hover { background:color-mix(in srgb,var(--ink) 2.5%,transparent); }
+.table-wrap table:has(th:nth-child(3):last-child) :is(td,th):first-child:not(.align-right) { min-width:7.1em; }
+.table-wrap table:has(th:nth-child(4)) :is(th,td) { min-width:7.8em; }
+.table-wrap table:has(th:nth-child(4)) .align-right { min-width:5.6em; }
+.table-wrap table:has(th:nth-child(4)) :is(td,th):first-child { min-width:8.55em; }
+.table-wrap:focus-visible, .code-block pre:focus-visible { outline-offset:-2px; }
+@container pane (max-width:525px) {
+  .table-wrap table { font-size:.91em; }
+  .table-wrap :is(th,td) { padding-inline:.43em; min-width:4.3em; }
+  .table-wrap table:has(th:nth-child(4):last-child) :is(th,td):not(.align-right) { min-width:6.6em; }
+}
+
+/* Inline code flows with the sentence. Fenced code retains indentation and columns. */
+:is(.prose,.doc,.user) :not(pre) > code, :is(.prose,.doc,.user) > code {
+  border-radius:5px; padding:.13em .34em;
+  font: .9em/1.45 var(--mono); background:var(--inline-code,color-mix(in srgb,var(--ink) 6%,transparent));
+  overflow-wrap:anywhere; box-decoration-break:clone; -webkit-box-decoration-break:clone;
+}
+.code-block {
+  overflow:hidden; min-width:0; margin-inline:0; border-radius:12px;
+  background:var(--code-bg); border:1px solid color-mix(in srgb,var(--ink) 6%,transparent);
+}
+.code-block figcaption { color:var(--sub); padding:10px 15px 0; font:520 12px/1.5 var(--font-sans,-apple-system,sans-serif); }
+.code-block pre { padding:14px 16px; margin:0; font: .9em/1.65 var(--mono); tab-size:4; white-space:pre; overflow-wrap:normal; }
+.code-block figcaption + pre { padding-top:9px; }
+.code-block code { font:inherit; font-variant-ligatures:none; }
+.code-block .tok-comment { color:var(--sub); }
+.code-block .tok-keyword { color:light-dark(#9e2753,#ff94ab); }
+.code-block .tok-call { color:light-dark(#6740ad,#cbb3ff); }
+.code-block .tok-key { color:light-dark(#006b73,#6cdad2); }
+.code-block .tok-constant { color:light-dark(#945000,#fac489); }
+.code-block .tok-string { color:light-dark(#17569a,#9fccff); }
+.code-block .addition { color:var(--green); background:color-mix(in srgb,var(--green) 8%,transparent); }
+.code-block .deletion { color:var(--red); background:color-mix(in srgb,var(--red) 8%,transparent); }
+.code-block .range { color:var(--sub); }
+.prose .gap-note { font-size:12px; color:var(--muted); padding:4px 0; }
+.prose .source-code { margin:6px 0; color:var(--sub); }
+.prose .source-code summary { font-size:13px; }
+:is(.prose,.doc) .literal, .source-code pre { white-space:pre-wrap; }
+:is(.prose,.doc) pre.literal, .source-code pre { font:.92em/1.65 var(--mono); padding:14px; background:var(--code-bg); border-radius:10px; }
+.prose .source-code pre { max-height:280px; overflow:auto; }

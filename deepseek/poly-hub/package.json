@@ -1,0 +1,20 @@
+{
+  "name":"@local/poly-hub",
+  "version":"1.6.3",
+  "description":"在 DeepSeek Harness 中管理本机项目、会话与多助手协作。",
+  "private":true,
+  "type":"module",
+  "main":"./index.js",
+  "exports":{
+    ".":"./index.js",
+    "./client":"./client.js",
+    "./icon":"./icon.svg",
+    "./locale/*.json":"./locale/*.json",
+    "./package.json":"./package.json"
+  },
+  "files":["index.js","client.js","icon.svg","cordis.patch.yml","runtime","locale/*.json"],
+  "dsh":{
+    "bundle":{"patch":"./cordis.patch.yml"},
+    "client":{"platform":"web","inject":["@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-ui-layout","@deepseek-ai/dsh-client-ui-sidebar"]}
+  }
+}

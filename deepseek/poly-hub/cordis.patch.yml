@@ -1,0 +1,3 @@
+- insert:
+    - id: poly-hub
+      name: '@local/poly-hub'

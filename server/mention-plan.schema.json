@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["steps"],
+  "properties": {
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "task", "after", "access"],
+        "properties": {
+          "id": {"type": "integer"},
+          "task": {"type": "string"},
+          "after": {"type": "array", "items": {"type": "integer"}},
+          "access": {"type": "string", "enum": ["context", "read", "edit"]}
+        }
+      }
+    }
+  }
+}
