@@ -16,6 +16,7 @@ for(const name of ['assets/logo.svg','ui/dist/app.html']){
   await copyFile(origin+'/'+name,'poly-hub/runtime/'+name);
 }
 await copyFile(origin+'/assets/logo.svg','poly-hub/icon.svg');
+await copyFile(origin+'/LICENSE','poly-hub/LICENSE');
 const hash=async file=>createHash('sha256').update(await readFile(file)).digest('hex');
 const meta={version:pkg.version,ui:await hash(origin+'/ui/dist/app.html'),server:await hash(origin+'/server/index.mjs')};
 await build({absWorkingDir:process.cwd(),entryPoints:["src/host.mjs"],outfile:"poly-hub/index.js",format:"esm",bundle:true,platform:"node",target:"node22",

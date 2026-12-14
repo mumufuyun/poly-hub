@@ -2,7 +2,7 @@
 
 Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions together by project. Switch the assistant for the next turn, or use `@` to delegate steps while keeping the original assistant in charge of the conversation.
 
-[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md)
+[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [Download offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v1.6.3/Poly-Hub-Preview-1.6.3.zip) · [MIT](LICENSE)
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
 
@@ -42,3 +42,7 @@ Each mention creates a step. The lead plans and summarizes. Click a result to in
 The hub reads local session indexes and transcripts and stores state and logs on the machine. Your selected CLIs may send prompts, files and shared history to their providers, incur charges or edit files. Native sessions retain their own history. Extra model-based summarization is off by default. Multiple sessions can work in the same directory. Use separate copies when changes could collide.
 
 This is an independent community project. Please remove private prompts, files, credentials and session identifiers from bug reports.
+
+## License
+
+Poly Hub is available under the [MIT License](LICENSE). Third-party dependencies retain their own licenses.

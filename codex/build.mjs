@@ -38,7 +38,7 @@ await writeFile(launcher,["#!/bin/sh","set -eu",'umask 077','export POLY_HUB_COD
   'exec node server/index.mjs --data-dir="${AGENT_HUB_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/agent-hub}"',
   ""].join("\n"));
 await chmod(launcher,0o755);
-for(const name of ["ui/dist/app.html","assets/logo.svg","server/mention-plan.schema.json",
+for(const name of ["LICENSE","ui/dist/app.html","assets/logo.svg","server/mention-plan.schema.json",
     ...(await readdir(join(source,"server"))).filter(x=>/\.(py|tsv|swift)$/.test(x)).map(x=>"server/"+x)])
   await copyFile(join(source,name),join(plugin,name));
 await copyFile(join(source,"codex/SKILL.md"),join(plugin,"skills/agent-hub/SKILL.md"));

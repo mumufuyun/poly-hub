@@ -2,7 +2,7 @@
 
 在同一个对话框里管理本机的 **Codex、Antigravity、Kimi Code 和 DeepSeek Harness** 会话。可以让另一位助手接着做，也可以用 `@` 请几位助手分工，把结果汇总回原会话。
 
-[English](README.en.md) · [安装](#安装) · [数据与权限](#数据与权限) · [开发与测试](CONTRIBUTING.md)
+[English](README.en.md) · [安装](#安装) · [数据与权限](#数据与权限) · [开发与测试](CONTRIBUTING.md) · [下载离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v1.6.3/Poly-Hub-Preview-1.6.3.zip) · [MIT](LICENSE)
 
 ![Poly Hub 的示例会话。左侧是项目和四种助手的会话，输入框中点名了两位助手](docs/workspace.png)
 
@@ -57,3 +57,7 @@ npm run setup:antigravity
 - 「带入共享上下文」控制 Poly Hub 补充的历史。续接原生会话时，原生助手仍然拥有自己的历史。额外的模型摘要默认关闭。
 - 不同会话可以同时使用同一目录。两个任务修改同一文件可能相互覆盖。需要隔离时选独立目录或项目副本。副本不会自动写回，目录选择也无法取代助手本身的权限管理。
 - 本项目独立开发，与各助手厂商没有隶属关系。请勿在公开 Issue 中粘贴真实会话、访问凭据或本机数据库。
+
+## 许可协议
+
+Poly Hub 采用 [MIT 许可证](LICENSE)。第三方依赖保留各自的许可证。

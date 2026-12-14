@@ -3,6 +3,7 @@
   "version":"1.6.3",
   "description":"在 DeepSeek Harness 中管理本机项目、会话与多助手协作。",
   "private":true,
+  "license":"MIT",
   "type":"module",
   "main":"./index.js",
   "exports":{
