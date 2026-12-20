@@ -2,7 +2,7 @@
 
 Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions together by project. Switch the assistant for the next turn, or use `@` to delegate steps while keeping the original assistant in charge of the conversation.
 
-[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [1.6.3 offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v1.6.3/Poly-Hub-Preview-1.6.3.zip) · [MIT](LICENSE)
+[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [2.5.1 offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v2.5.1/Poly-Hub-Preview-2.5.1.zip) · [MIT](LICENSE)
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
 

@@ -2,7 +2,7 @@
 
 在同一个对话框里管理本机的 **Codex、Antigravity、Kimi Code 和 DeepSeek Harness** 会话。可以让另一位助手接着做，也可以用 `@` 请几位助手分工，把结果汇总回原会话。
 
-[English](README.en.md) · [安装](#安装) · [数据与权限](#数据与权限) · [开发与测试](CONTRIBUTING.md) · [1.6.3 离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v1.6.3/Poly-Hub-Preview-1.6.3.zip) · [MIT](LICENSE)
+[English](README.en.md) · [安装](#安装) · [数据与权限](#数据与权限) · [开发与测试](CONTRIBUTING.md) · [2.5.1 离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v2.5.1/Poly-Hub-Preview-2.5.1.zip) · [MIT](LICENSE)
 
 ![Poly Hub 的示例会话。左侧是项目和四种助手的会话，输入框中点名了两位助手](docs/workspace.png)
 
