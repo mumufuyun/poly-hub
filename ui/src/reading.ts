@@ -21,7 +21,7 @@ type Mounted=Pick<Row,"key"|"signature"|"anchors">&{node:HTMLElement};
 
 // A newly started task may acquire an id before its first reply. A resumed,
 // forked or shared thread can contain unrelated turns, even with the same prompt.
-export function newJobPage(detail:Detail|undefined,job:Job){
+export function newJobPage(detail:Detail|undefined,job:JobSummary & {fork_from_job?:string}){
   if(!detail||job.session_id||job.fork_from_job||!job.resolved_session_id||
      detail.turn_page?.more||detail.turn_page?.limited||detail.poly||detail.session.poly||
      detail.session.engine!==job.engine||detail.session.id!==job.resolved_session_id||

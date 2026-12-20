@@ -21,7 +21,7 @@ def instructions(text,marks):
     return result
 
 
-def freeze(db,spec,seats):
+def freeze(db,spec,seats,sources=None):
     root=spec["root"]
     modes=spec["routes"]
     wanted={s["engine"] for s in seats}
@@ -35,8 +35,22 @@ def freeze(db,spec,seats):
         options.append(dict(key=key,engine=eng,label=row["label"][:80],last=row["last_main"],
                             lead=spec.get("target")==key))
     options.sort(key=lambda x:x['last'],reverse=True)
+    if sources is not None:
+        # Reply order first. A user-selected [续用:id] can still name another
+        # thread in this room, but it must not become visible to other seats.
+        rank={key:i for i,key in enumerate(sources)}
+        options.sort(key=lambda x:rank.get(x["key"],len(rank)))
+        pins=tuple(m for m in modes if m and m not in ("reuse","new","independent"))
+        # An implicit follow-up should still allow a different assistant to
+        # reuse its thread. Never force a new session merely for switching.
+        scoped=wanted if spec.get("reply_to") else {poly.split(k)[0] for k in sources}
+        options=[item for item in options if item["engine"] not in scoped or item["key"] in rank
+                 or poly.split(item["key"])[1].startswith(pins)]
     for n,(seat,mode) in enumerate(zip(seats,modes),1):
         possible=[i for i,item in enumerate(options,1) if item["engine"]==seat["engine"]]
+        if sources is not None and seat["engine"] in scoped and mode in ("","reuse"):
+            possible=[i for i in possible if options[i-1]["key"] in rank]
+            seat["choices"]=possible[:24]
         if mode and mode not in ("reuse","new","independent"):
             possible=[i for i in possible if poly.split(options[i-1]["key"])[1].startswith(mode)]
             if len(possible)!=1:raise ValueError(f"第 {n} 步指定的会话已变化，请重新选择")
@@ -57,7 +71,8 @@ def seats_for_plan(data):
         if seat.get("require_reuse"):row["要求续用"]=True
         row["可选会话"]=[dict(session=n,标题=item["label"],主助手当前会话=item["lead"])
             for n,item in enumerate(data.get("threads",[]),1)
-            if item["engine"]==seat["engine"] and seat.get("pin",n)==n][:24]
+            if item["engine"]==seat["engine"] and seat.get("pin",n)==n
+            and ("choices" not in seat or n in seat["choices"])][:24]
         out.append(row)
     return out
 
@@ -94,10 +109,11 @@ def resolve(db,lead,run,data,steps):
         s,seat=steps[i-1],data["seats"][i-1]
         engine=seat["engine"]
         index=seat.get("pin",s.get("session",0))
-        if index and (index>len(threads) or threads[index-1]["engine"]!=engine):
+        if index and (index>len(threads) or threads[index-1]["engine"]!=engine
+                      or ("choices" in seat and index not in seat["choices"])):
             raise ValueError(f"第 {i} 步的会话编号不属于当前助手，未派发")
         if seat.get("require_reuse") and not index:
-            opts=[n for n,t in enumerate(threads,1) if t["engine"]==engine]
+            opts=seat.get("choices",[n for n,t in enumerate(threads,1) if t["engine"]==engine])
             if len(opts)!=1:raise ValueError(f"第 {i} 步请指定要续用的原生会话")
             index=opts[0]
         if not index:continue

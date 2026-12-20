@@ -108,7 +108,7 @@ class Session:
 
     def attach(self,cwd,sid,model,effort):
         meta=self.rpc("initialize",protocolVersion=1,clientCapabilities={},
-                      clientInfo={"name":"Poly Hub","version":"2.5.1"})
+                      clientInfo={"name":"Poly Hub","version":"2.6.0"})
         info=meta.get("agentInfo",{})
         if (meta.get("protocolVersion")!=1 or info.get("name")!="Antigravity ACP Server"
                 or info.get("version") not in HANDOFF_VERSIONS):

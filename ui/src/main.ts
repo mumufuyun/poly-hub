@@ -1,3 +1,4 @@
+import {RunProgress} from "./run-progress";
 import {TurnControls,type Intent} from "./turns";
 import {showDecisions,replyArgs,sharedView,savedResponses,restoreResponses} from "./dialogue";
 import {SessionLibrary} from "./library";
@@ -6,7 +7,8 @@ import {attachReferences} from "./open-reference";
 import {Mentions,mentions,requestId,retryDialog} from "./mentions";
 import { Studio } from "./studio";
 import {forkLink,indexSessions} from "./forks";
-import {nativeRow,owner,targetPicker,type Room,type RoomResponse} from "./poly";
+import {deliveryCaptions,nativeRow,owner,targetPicker,type Room,type RoomResponse} from "./poly";
+import {changeQuote,renderQuotes,showSource,sourceThread,updatePressed,visibleReply,type ReplyDraft} from "./replies";
 import { savedChoices, restoreChoices, choiceChanged, configure, directories, keepTarget, retryCatalogs, selection, setDirectories, type Catalog, type Choice } from "./controls";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { byId, engineIcon, html, icon, paint } from "./markup";
@@ -34,6 +36,8 @@ import { aliasForm, rerouteForm, reuseForm, documents, projectForm, setupBinding
 import {sidebarUpdates,start,type Build} from "./sidebar-update";
 
 type Conversation = {
+  reference?:ReplyDraft;
+  anchor?:number;
   intent?:Intent;
   key: string;
   engine: Engine;
@@ -55,7 +59,7 @@ type Conversation = {
   focusLatest?: boolean;
 };
 type Cursor={range?:[number,number];direction?:"forward"|"backward"|"none";scroll?:number;left?:number};
-type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];engine:Engine;dest?:string;share?:boolean};
+type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number};
 type NativeSnapshot={
   fresh:Draft;search:Cursor & {text:string};filtersOpen:boolean;focus?:"reply"|"new"|"search"|"stream";
   viewport:ReturnType<ReadingPane["view"]["snapshot"]>;
@@ -68,7 +72,7 @@ type Snapshot = {
   lastLaunch:string;drafts:Map<string,Draft>;conversation?:Conversation;
   data:Dashboard;choices:Map<string,Choice>;native?:NativeSnapshot;
 };
-const version="2.5.1";
+const version="2.6.0";
 start(version,()=>new App({ name:"Poly Hub",version },{}),mount);
 
 function mount(app:App,restore?:Snapshot){
@@ -203,6 +207,7 @@ const replyTarget = byId<HTMLSelectElement>("reply-target");
 const folders = byId("new-folders");
 const cwd = folders.querySelector("input")!;
 let folderScope = "";
+const runProgress=new RunProgress(tool);
 const turns=new TurnControls(tool,()=>{if(current)drawControls(current)},notify);
 const progressView=new SessionProgress(()=>{if(current)drawControls(current)});
 let documentScope: string | undefined;
@@ -281,7 +286,10 @@ listen(window,"resize",requestAway);
 const reading=new ReadingPane();
 // Embedded WebKit can defer ResizeObserver while the host is backgrounded.
 // Keep the last reply in sight as the draft gains or loses a line.
-draft.addEventListener("input",()=>reading.view.reflow());
+draft.addEventListener("input",()=>{
+  if(current?.poly)current.anchor=draft.value.trim()?current.anchor??visibleReply(current.poly):undefined;
+  reading.view.reflow();
+});
 const refreshButton = document.querySelector<HTMLButtonElement>('[data-action="refresh"]')!;
 const pollButton = byId("poll");
 const toast = byId("toast");
@@ -972,25 +980,32 @@ function drawControls(c: Conversation) {
   const links=progressLinks(c.detail,c.job);
   const covered=progressView.render(c.session?.key||c.key,links,c.job?.task_id,job);
   const delivery=nativeRun(c)?.delivery;
-  const caption=delivery&&({confirm:"等你确认",approved:"正在核对设置",submitting:"正在发送",pending:"等待原会话接收",withdraw:"正在撤回",active:"原会话执行中"})[delivery.phase];
-  paint("run-status",caption?html`<span class="job-state" role="status">Codex · ${caption}</span>`:c.poly||covered?html``:runStatus(c.job||job,c.session));
+  const caption=delivery&&deliveryCaptions[delivery.phase];
+  paint("run-status",c.poly||covered?html``:caption?html`<span class="job-state" role="status">Codex · ${caption}</span>`:runStatus(c.job||job,c.session));
   const timer=byId(covered?"session-route":"run-status").querySelector<HTMLElement>("time:empty");
   if(timer)tickTimer(timer);
   const stop = byId("native-turn");
   const send = byId<HTMLButtonElement>("send");
-  const phase=nativeRun(c)?.delivery?.phase;
+  const phase=delivery?.phase;
   stop.toggleAttribute("data-turn-active",!!job&&!c.poly);
-  const stopLabel=phase==="active"?"请在 Codex 原会话停止":phase==="pending"||phase==="submitting"?"撤回":phase==="confirm"?"取消发送":"停止";
+  const stopLabel=phase==="pending"||phase==="submitting"?"撤回":phase==="confirm"?"取消发送":"停止";
   stop.dataset.stopLabel=stopLabel;
-  stop.dataset.stopDisabled=String(phase==="active");
+  stop.dataset.nativeStop=String(phase==="active");
   stop.dataset.turnJob=c.poly?"":job?.id||"";
   stop.dataset.turnStop=phase==="withdraw"?"":stop.dataset.turnJob;
   stop.hidden=!!c.poly;
-  const engine = replyEngine.value as Engine;
-  const transfer=engine!==c.engine;
   const room=c.poly;
   const native=!!(c.parent||c.executionRoot);
   const withTeam=!!sid&&!native&&mentions(draft.value).length>0;
+  // @ appoints collaborators. The quoted answer supplies evidence, and
+  // only an explicit assistant selection should change who coordinates.
+  if(room&&c.reference&&!c.reference.manual&&!!c.reference.team!==withTeam){
+    c.reference.team=withTeam;
+    c.dest=withTeam?undefined:resumeDestination(c);
+    setEngine(replyEngine,!withTeam&&c.reference.sources.length===1?c.reference.sources[0].engine:c.engine);
+  }
+  const engine = replyEngine.value as Engine;
+  const transfer=engine!==c.engine;
   const enhanced=!!sid && !native && (!!room||transfer||withTeam||(!c.session?.is_sidecar && c.session?.session_kind!=="feishu"));
   const busy=roomBusy(room);
   const modern=data?.turns_version===1;
@@ -1018,9 +1033,10 @@ function drawControls(c: Conversation) {
   const pid=conversationScope(c);
   if(data&&enhanced){
     const root=room?.root||c.engine+":"+sid;
-    targetPicker(data,room,root,pid,engine,c.dest,c.detail?.turns,withTeam,!!busy);
+    targetPicker(data,room,root,pid,engine,c.dest,c.detail?.turns,withTeam,!!busy,!!c.reference);
     const share=!!room||transfer||withTeam||replyTarget.value!==root;
-    includeContext.parentElement!.hidden=!share;
+    includeContext.parentElement!.hidden=!share||!!c.reference;
+    if(c.reference)byId("shared-preview").hidden=true;
     byId("route-tools").hidden=!share&&byId("reply-target-field").hidden;
     if(!share){byId("shared-preview").hidden=true;replySettings.classList.remove("custom")}
     placeMenus();
@@ -1028,6 +1044,8 @@ function drawControls(c: Conversation) {
   renderReturn(links,c.engine+":"+sid,pid);
   const readOnly=modern&&!!c.executionRoot&&!sid;
   const target=room?replyTarget.value:sid?c.engine+":"+sid:"";
+  const invalidQuote=!!c.reference&&(!room?.events||room.reply_version!==1||target==="__missing__");
+  renderQuotes(c.reference,!!room?.events&&target==="__missing__");
   const waitingOwner=room&&c.dest===undefined&&!target&&engine===c.engine&&
     /:poly-[a-f0-9]{32}$/.test(room.owner)&&room.events?.some(e=>
       e.kind==="say"&&e.engine===engine&&["queued","running","waiting"].includes(e.status));
@@ -1040,7 +1058,7 @@ function drawControls(c: Conversation) {
   if(sending)continuation.setAttribute("aria-busy","true");
   else continuation.removeAttribute("aria-busy");
   const legacyBusy=!modern&&(!!(c.parent||c.executionRoot)?.poly?.pending||!!busy||!!job);
-  send.disabled=sending||assign.disabled||legacyBusy||mode.stale||(!steer&&readOnly)||!!(room&&!room.events)||(!sid&&transfer);
+  send.disabled=sending||assign.disabled||legacyBusy||mode.stale||invalidQuote||(!steer&&readOnly)||!!(room&&!room.events)||(!sid&&transfer);
   send.title=sending?"正在发送":assign.disabled?"正在更新所属项目":mode.stale?"此轮暂不可追加，草稿已保留":
     readOnly&&!steer?"请在主会话下指令":send.disabled?"等待当前会话就绪":"";
   const label=mode.label!=="发送"?mode.label:withTeam?"由 "+engines[engine]+" 编排并汇总":sid?"发送":"执行";
@@ -1068,6 +1086,7 @@ function drawConversation(c: Conversation, first = false, expanding = false) {
   const parent=c.parent||c.executionRoot;
   showDecisions(c.poly||parent?.poly,parent?c.session?.key:undefined);
   reading.render(detail,job,c.continuation,first,atEnd,expanding);
+  updatePressed(c.reference);
   turns.mount();
   requestAway();
   studio.render(!job?detail:undefined,c.turnCount||16,c.engine,!!c.executionRoot);
@@ -1169,7 +1188,7 @@ async function loadConversation(expand=false, loadedJob?:Job) {
       if(poly?.root!==c.poly.root||!Array.isArray(poly.events))throw new Error("会话内容暂不可用，请重试");
       const same=!reply.revision&&!expand&&JSON.stringify(c.poly)===JSON.stringify(poly);
       const changeEngine=owner(poly)!==c.engine;
-      const follow=replyEngine.value===c.engine&&c.dest===undefined&&!draft.value;
+      const follow=replyEngine.value===c.engine&&c.dest===undefined&&!draft.value&&!c.reference;
       // Keep a draft addressed to its original thread while concurrent
       // completions update the room's default owner.
       if(c.dest===undefined&&draft.value&&replyTarget.value&&replyTarget.value!=="__missing__"&&
@@ -1189,6 +1208,7 @@ async function loadConversation(expand=false, loadedJob?:Job) {
     }catch(err){
       if(c===current&&version===detailVersion)readFailure(c,err);
     }finally{
+      if(c===current&&version===detailVersion&&c.poly?.events)runProgress.sync(c.poly.events,data?.jobs||[]);
       if(expand){
         c.expanding=false;
         if(c===current)reading.busy(false);
@@ -1315,14 +1335,14 @@ function restoreCursor(field:HTMLInputElement|HTMLTextAreaElement,saved?:Cursor)
 }
 function replyDraft(c:Conversation):Draft{
   return {intent:c.intent,text:draft.value,routes:at.routes(draft),engine:replyEngine.value as Engine,
-    dest:c.dest,share:includeContext.checked,...cursor(draft)};
+    dest:c.dest,share:includeContext.checked,reference:c.reference,anchor:c.anchor,...cursor(draft)};
 }
 function switchView(c?: Conversation,resuming=false) {
   management=undefined;
   if(current?.key!==c?.key)files.close();
   if (current) {
     if(!current.job)reading.view.leave(current.key,current.detail,current.turnCount);
-    if (draft.value || current.intent || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
+    if (draft.value || current.intent || current.reference || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
       drafts.set(current.key,replyDraft(current));
     else drafts.delete(current.key);
   }
@@ -1343,6 +1363,8 @@ function switchView(c?: Conversation,resuming=false) {
   if(!c.job&&!c.detail)c.turnCount=reading.view.limit(c.key);
   c.dest=saved?.dest;
   c.intent=saved?.intent;
+  c.reference=saved?.reference;
+  c.anchor=saved?.anchor;
   includeContext.checked=saved?.share??true;
   draft.value = saved?.text ?? "";
   at.restoreRoutes(draft,saved?.routes);
@@ -1604,6 +1626,26 @@ async function attachNative(item:Conversation,sendAfter=false,lockProject=false)
   return {created,root,existing};
 }
 
+function resumeDestination(c:Conversation){
+  if(!c.poly||c.reference?.sources.length!==1||c.reference.manual)return;
+  return sourceThread(c.poly,c.reference.sources[0]);
+}
+async function visitSource(c:Conversation,seq:number){
+  const preview=c.reference?.sources.find(q=>q.seq===seq)||
+    c.poly?.events?.flatMap(e=>e.reply_sources||[]).find(q=>q.seq===seq);
+  while(current===c){
+    if(showSource(seq))return;
+    if(c.expanding||!c.detail?.turn_page?.more)break;
+    const previous=c.turnCount;
+    await loadConversation(true);
+    if(previous===c.turnCount)break;
+  }
+  if(current!==c)return;
+  if(!preview||confirmBox.open)throw Error("原回复不在当前记录中");
+  paint("confirm",html`<form method="dialog"><h2 id="confirm-title">${engines[preview.engine]} · 回复摘录</h2>
+    <p>${preview.prompt}</p><pre>${preview.reply}</pre><footer><button autofocus>关闭</button></footer></form>`);
+  confirmBox.showModal();
+}
 async function runAction(action: string, id: string, item=current) {
   const task = drawerTab==="records"?records.find(id):
     (drawerTab==="trace"&&traceInfo?.task.id===id?traceInfo.task:undefined) || data?.tasks.find(t => t.id === id);
@@ -1612,6 +1654,35 @@ async function runAction(action: string, id: string, item=current) {
   const room=item?.poly||item?.parent?.poly||item?.executionRoot?.poly;
   const control=(args:Record<string,unknown>)=>tool<{root?:string}>("app_dispatch",{
     engine:"poly",prompt:"",session_id:JSON.stringify({root:room?.root,...args})});
+  if(action.startsWith("quote-")){
+    if(!item?.poly||current!==item)return;
+    if(action==="quote-source")return visitSource(item,Number(id));
+    if(action==="quote-choose"){
+      replySettings.open=true;placeMenus();
+      (byId("reply-target-field").hidden?separate:replyTarget).focus();
+      return;
+    }
+    if(pending.has(replyKey(item)))return;
+    if(item.intent?.kind==="steer")throw Error("正在补充本轮。请先取消补充，再选择要回复的消息");
+    const previous=item.reference;
+    const ref=changeQuote(item.poly,previous,Number(id),action==="quote-remove",replyEngine.value as Engine,item.dest);
+    item.reference=ref;
+    if(ref&&previous?.manual){
+      item.reference={...ref,manual:true};
+    }else if(ref){
+      item.dest=resumeDestination(item);
+      setEngine(replyEngine,ref.sources.length===1?ref.sources[0].engine:item.engine);
+    }else if(previous){
+      item.dest=previous.initial.dest;
+      setEngine(replyEngine,previous.initial.engine);
+    }
+    replySettings.open=false;
+    drawControls(item);
+    updatePressed(ref);
+    reading.view.reflow();
+    draft.focus({preventScroll:true});
+    return;
+  }
   if(action==="session-memory"||action==="session-records"){
     if(!item?.session)return;
     const key=item.key;
@@ -1641,12 +1712,13 @@ async function runAction(action: string, id: string, item=current) {
     replySettings.open=false;
     if(action==="turn-new"){
       if(!item.poly||separate.hidden||item.intent||mentions(draft.value).length)return;
-      item.dest=item.dest===""?undefined:"";
+      item.dest=item.dest===""?resumeDestination(item):"";
       setupChoices(replyEngine);
     }else if(action==="turn-clear"){
       if(item.intent)item.intent=undefined;
-      else{item.dest=undefined;setupChoices(replyEngine)}
+      else{item.dest=resumeDestination(item);setupChoices(replyEngine)}
     }else if(action==="turn-steer"||action==="turn-after"){
+      if(item.reference&&action==="turn-steer")throw Error("引用将作为下一轮发送。如需补充本轮，请先取消引用");
       item.intent=turns.bind(action==="turn-steer"?"steer":"after",id);
     }
     drawControls(item);
@@ -1756,7 +1828,8 @@ async function runAction(action: string, id: string, item=current) {
     case "fork-fold":toggle(state.closedForks!,id);drawTree();break;
     case "poly-fold":toggle(state.polyOpen!,id);drawTree();break;
     case "poly-native":{
-      const parent=data?.sessions.find(x=>x.poly?.members.some(m=>m.key===id))||
+      const parent=(current?.poly?.members.some(m=>m.key===id)?current.session:undefined)||
+        data?.sessions.find(x=>x.poly?.members.some(m=>m.key===id))||
         (current?.poly?current.session:current?.parent);
       const member=parent?.poly?.members.find(m=>m.key===id);
       if(!member||!parent)throw new Error("请刷新会话");
@@ -2001,7 +2074,15 @@ function finishDraft(c:Conversation,text:string,intent?:Intent,resetRoute=false)
   current.intent=undefined;
   if(draft.value===text){
     draft.value="";
-    if(resetRoute){current.dest=undefined;includeContext.checked=true}
+    current.anchor=undefined;
+    if(resetRoute){
+      current.dest=undefined;includeContext.checked=true;
+      if(current.reference){
+        current.reference=undefined;
+        updatePressed();
+        setEngine(replyEngine,current.engine);
+      }
+    }
   }
   replySettings.open=false;
   drawControls(current);
@@ -2102,6 +2183,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
   // Steer the exact acknowledged native turn. Treat @ tokens as literal
   // user input and never fall through to a new turn on failure.
   if(form===continuation&&current?.intent?.kind==="steer"){
+    if(current.reference)throw Error("请先取消引用或取消补充本轮");
     if(!prompt.trim())throw Error("请填写补充内容");
     if(data?.turns_version!==1)throw Error("补充通道暂不可用，草稿已保留");
     const source=current;
@@ -2147,7 +2229,11 @@ async function submit(form: HTMLFormElement, run: boolean) {
       const dest=parent?target.engine+":"+from.sessionId:replyTarget.value;
       if(dest==="__missing__")throw new Error(byId("reply-target-field").hidden?
         "原生会话已不可用，请重新选择助手后再发送":"请重新选择原生会话");
-      const kind=parent?"native":modern&&target.dest===""&&!invited.length?"call":"say";
+      const quoted=!parent&&target.reference?.sources.length?target.reference.sources.map(q=>q.seq):undefined;
+      if(quoted&&(!modern||room?.reply_version!==1))throw Error("当前服务无法发送引用，请刷新。草稿已保留");
+      const anchor=modern&&!parent&&!quoted&&!intent&&includeContext.checked&&room?.reply_version===1?
+        target.anchor??visibleReply(room):undefined;
+      const kind=parent?"native":quoted||modern&&target.dest===""&&!invited.length?"call":"say";
       const before=draft.value;
       let newLock="";
       const share=!parent&&includeContext.checked;
@@ -2177,7 +2263,8 @@ async function submit(form: HTMLFormElement, run: boolean) {
         const args={
           root,version:room?.version||0,project_id:parent?.project_id||target.session?.project_id||from.projectId,engine,
           target:dest,...(modern&&!dest&&(target.dest===""||engine!==from.engine)?{continuation_mode:"new"}:{}),
-          ...(invited.length?{invited,token:requestId()}:{kind}),prompt:routed,include:share,...choice
+          ...(invited.length?{invited,token:requestId()}:{kind}),prompt:routed,include:share,...choice,
+          ...(quoted?{kind,reply_to:quoted}:anchor?{anchor_seq:anchor}:{})
         };
         if(modern){
           const result=await turns.submit(method,args,intent);
@@ -2196,7 +2283,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
       if(current?.key===target.key){
         target=current;
         const unchanged=draft.value===before;
-        if(unchanged)draft.value="";
+        if(unchanged){draft.value="";target.anchor=undefined;target.reference=undefined;updatePressed()}
         if(target.intent===intent)target.intent=undefined;
         replySettings.open=false;
         if(parent){
@@ -2334,6 +2421,37 @@ listen(document,"click", event => {
   const b = element.closest<HTMLButtonElement>("button[data-action]");
   if (!b || b.disabled) return;
   const { action = "", id = "" } = b.dataset;
+  if(action==="run-toggle"||action==="native-stop"){
+    const box=b.closest(".run-shell");
+    const toggle=box?.querySelector<HTMLButtonElement>(".run-toggle");
+    const details=box?.querySelector<HTMLElement>(".run-details");
+    if(!toggle||!details){
+      if(action==="native-stop")notify("这轮由 Codex 控制，请在 Codex 客户端的对应会话中停止。");
+      return;
+    }
+    const explain=action==="native-stop";
+    const expand=explain||details.hidden;
+    const help=details.querySelector<HTMLElement>(".run-help");
+    if(help)help.hidden=!explain;
+    toggle.setAttribute("aria-expanded",String(expand));
+    toggle.title=expand?"收起执行详情":"展开执行详情";
+    details.hidden=!expand;
+    if(expand){
+      const caption=toggle.querySelector<HTMLElement>(".run-caption")!;
+      const update=details.querySelector<HTMLElement>(".run-update")!;
+      update.hidden=!update.textContent||caption.scrollWidth<=caption.clientWidth;
+      const start=data?.jobs.find(j=>j.id===toggle.dataset.id)?.started_at;
+      const timer=details.querySelector<HTMLElement>("time")!;
+      if(start&&Number.isFinite(Date.parse(start))){
+        timer.dataset.start=start;
+        timer.hidden=false;
+        tickTimer(timer);
+      }
+    }
+    if(expand&&details.getBoundingClientRect().bottom>stream.getBoundingClientRect().bottom)
+      details.scrollIntoView({block:"nearest"});
+    return;
+  }
   if(action==="open-file"){void openFile(b);return}
   if(action==="more-session"){sessionMenu.toggle(b);return}
   const inMenu=sessionMenu.panel.contains(b);
@@ -2381,6 +2499,7 @@ listen(document,"change", event => {
   const el = event.target as HTMLSelectElement;
   if(current&&el===replyTarget){
     current.dest=el.value;
+    if(current.reference)current.reference.manual=true;
     if(!current.poly && el.value===current.engine+":"+sessionId(current)){
       current.dest=undefined;
       if(!mentions(draft.value).length)includeContext.checked=true;
@@ -2407,6 +2526,7 @@ listen(document,"change", event => {
   if (el === newEngine || el === replyEngine) {
     if(el===newEngine){setEngine(el,el.value as Engine);drawComposer()}
     if (el === replyEngine && current) {
+      if(current.reference)current.reference.manual=true;
       if(!current.poly||current.dest!=="")current.dest=undefined;
       setEngine(el,el.value as Engine);
       at.close();drawControls(current);

@@ -1364,3 +1364,38 @@ dialog footer { flex-wrap: wrap; justify-content: flex-end; padding-top: 4px; }
   #continue-form .reply-bar:has(#turn-options:not([hidden])){flex-wrap:wrap}
   #continue-form .reply-bar .reply-actions {gap:0}
 }
+
+/* One disclosure and one independent stop target per running turn. */
+.run-line {
+  display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 6px;
+  min-width:0;color:var(--sub);
+}
+.run-line .run-toggle {
+  display:flex;align-items:center;justify-content:flex-start;
+  width:100%;min-width:0;padding:5px 6px 5px 1px;gap:7px;
+  min-height:34px;border-radius:8px;font-size:13px;text-align:left;font-weight:400;
+}
+.run-toggle b {font-weight:550;color:var(--ink);flex:none}
+.run-toggle .status {width:6px;height:6px;margin-left:3px}
+.run-toggle .run-caption {flex:1;min-width:0;color:var(--sub)}
+.run-toggle>svg:last-child {color:var(--muted)}
+.run-toggle[aria-expanded="true"]>svg:last-child {transform:rotate(90deg)}
+.run-line .turn-actions {display:contents}
+.run-line .turn-receipts {grid-column:1/-1;min-width:0}
+.turn-actions button.run-stop {
+  height:30px;width:30px;min-width:30px;border-radius:8px;padding:0;color:var(--sub);
+}
+.turn-actions .run-stop:hover {background:var(--hover);color:var(--ink)}
+.run-details {
+  margin:4px 0 10px 9px;padding-left:14px;border-left:1px solid var(--rule);
+  color:var(--sub);font-size:12px;line-height:1.65;overflow-wrap:anywhere;
+}
+.run-details p {margin:0 0 5px}
+.run-meta {display:flex;align-items:center;flex-wrap:wrap;gap:3px 12px;color:var(--muted)}
+.run-meta button {min-height:26px;padding:2px 3px;gap:2px;font-size:12px}
+.run-meta button:hover {color:var(--ink)}
+.run-line .run-toggle:focus-visible,.turn-actions .run-stop:focus-visible {
+  outline:1px solid var(--sub);outline-offset:0;
+}
+#turn-options-list button {white-space:nowrap}
+#turn-options-list button .clip {flex:1}

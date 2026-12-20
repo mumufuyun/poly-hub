@@ -24,15 +24,18 @@ function question(text: string,anchor="") {
   return html`<article class="user" data-anchor="${anchor}">${userText(promptText(text))}</article>`;
 }
 
-function stepSummary(tools: string[]) {
-  const labels: Record<string, string> = { read_file: "读取文件", run_command: "执行命令",
+const toolLabels: Record<string, string> = { read_file: "读取文件", run_command: "执行命令",
     exec: "使用工具", exec_command: "执行命令", shell_command: "执行命令",
     grep_search: "检索代码", web__run: "搜索网页", write_stdin: "读取输出", apply_patch: "修改文件", edit_file: "修改文件", search_web: "搜索网页",
-    write_file: "写入文件", view_file: "查看文件" };
+    write_file: "写入文件", view_file: "查看文件", find_by_name:"查找文件", invoke_subagent:"调用子助手" };
+export function knownToolLabel(tool: string) {
+  const name=tool.split(".").at(-1)!;
+  return Object.hasOwn(toolLabels,name)?toolLabels[name]:"";
+}
+function stepSummary(tools: string[]) {
   const counts = new Map<string, number>();
   for (const tool of tools) {
-    const name=tool.split(".").at(-1)!;
-    const label = Object.hasOwn(labels,name) ? labels[name] : tool;
+    const label = knownToolLabel(tool)||tool;
     counts.set(label, (counts.get(label) || 0) + 1);
   }
   return [...counts].map(([name, n]) => n > 1 ? `${name} × ${n}` : name).join(" · ");

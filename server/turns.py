@@ -48,7 +48,9 @@ def row(db,key):
 
 
 def view(r):
-    return dict(id=r["id"],method=r["method"],status=r["status"],prompt=json.loads(r["payload"]).get("prompt",""),
+    args=json.loads(r["payload"])
+    return dict(id=r["id"],method=r["method"],status=r["status"],prompt=args.get("prompt",""),
+                **{k:args[k] for k in ("reply_to","anchor_seq") if k in args},
                 engine=r["engine"],root=r["root"],target=r["target"],target_job=r["target_job"],
                 after=r["after_job"],error=r["error"],revision=r["revision"],created=r["created"])
 
@@ -74,9 +76,10 @@ def check_args(method,args):
     if method not in METHODS or not isinstance(args,dict):
         raise ValueError("未知的会话操作")
     common={"engine","project_id","prompt","model","reasoning_effort"}
+    shared={"root","target","version","include","kind","continuation_mode","reply_to","anchor_seq"}
     extra={"app_dispatch":{"session_id","cwd","extra_dirs","return_job_id","task_id"},
-           "app_poly_send":{"root","target","version","include","kind","continuation_mode"},
-           "app_mention_send":{"root","target","version","include","invited","token","continuation_mode"}}
+           "app_poly_send":shared,
+           "app_mention_send":shared|{"invited","token"}}
     if args.keys()-(common|extra[method]):raise ValueError("发送参数已变更，请重新选择目标")
     eng=text(args.get("engine"),30)
     if eng not in ("agy","codex","deepseek","kimi"):raise ValueError("未知助手")
@@ -99,6 +102,8 @@ def check_args(method,args):
     if target and (poly.split(target)[0]!=eng or poly.virtual(target)):
         raise ValueError("目标会话已变化")
     if method=="app_poly_send" and args.get("kind") not in ("native","say","call"):
+        raise ValueError("请重新选择会话类型")
+    if method=="app_mention_send" and args.get("kind","say") not in ("say","call"):
         raise ValueError("请重新选择会话类型")
     mode=args.get("continuation_mode","auto")
     if mode not in poly.CONTINUATION_MODES or (mode=="new" and target) or (mode in ("reuse","fork") and not target):
@@ -177,6 +182,7 @@ def claim(db,r):
     target=origin(db,r,args)
     root=r["root"]
     check_room(db,root,target)
+    if root:poly.context.validate_replies(db,root,dict(args,after_job=r["after_job"]))
     if target and target!=r["target"]:
         db.execute("UPDATE followups SET target=? WHERE id=?",(target,r["id"]))
     for jid in dict.fromkeys([r["after_job"],r["target_job"],r["blocker"]]):
@@ -287,6 +293,10 @@ def submit(api,db,directory,req):
                     WHERE e.root=? AND e.kind='say' AND j.engine=? AND j.status IN ('queued','running','waiting')
                     ORDER BY e.seq DESC LIMIT 1""",(root,args["engine"])).fetchone()
                 if pending:target_job=pending[0]
+            # Freeze the sender's selection before any wait for a lane.
+            if not after:args=poly.context.pin_legacy_reply(db,root,args,target,queue=True)
+            _,anchor=poly.context.validate_replies(db,root,dict(args,after_job=after))
+            if not anchor:args={key:value for key,value in args.items() if key!="anchor_seq"}
         if after:
             prior_job=fetch_job(db,after)
             if not prior_job or prior_job["project_id"]!=args["project_id"] or not (

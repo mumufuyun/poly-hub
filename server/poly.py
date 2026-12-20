@@ -22,6 +22,29 @@ def init_parallel(db):
     db.execute("""CREATE TABLE IF NOT EXISTS poly_turn_context(
         job TEXT PRIMARY KEY, skipped TEXT NOT NULL, notes TEXT NOT NULL,
         dependency INTEGER NOT NULL DEFAULT 0, delivered TEXT NOT NULL DEFAULT '[]')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS poly_reply_links(
+        job TEXT PRIMARY KEY, reply_to TEXT NOT NULL, anchor_seq INTEGER NOT NULL)""")
+    # A late @ summary can become the last write on a native thread without
+    # being the last visible question. Update this pointer on actual writes.
+    db.execute("""CREATE TABLE IF NOT EXISTS poly_native_heads(
+        root TEXT NOT NULL,native TEXT NOT NULL,seq INTEGER NOT NULL,
+        PRIMARY KEY(root,native))""")
+    # A private @ delegate, cancellation or failed write can also move the
+    # native head. Invalidate it in the completion transaction, even when the
+    # job has no public event. finish() restores a known public head on success.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS poly_invalidate_head AFTER UPDATE OF status ON jobs
+        WHEN old.status IN ('queued','running','waiting') AND new.status IN ('done','failed','cancelled')
+         AND (new.session_id!='' OR new.resolved_session_id!='')
+        BEGIN
+            INSERT OR REPLACE INTO poly_native_heads(root,native,seq)
+                SELECT root,native,0 FROM poly_members WHERE native IN (
+                    new.engine||':'||new.session_id,new.engine||':'||new.resolved_session_id)
+                OR (new.engine='agy' AND native IN (
+                    SELECT source_key FROM session_bridges WHERE target_engine='agy'
+                       AND target_session_id IN (new.session_id,new.resolved_session_id)
+                    UNION SELECT 'agy:'||target_session_id FROM session_bridges WHERE target_engine='agy'
+                       AND source_key IN ('agy:'||new.session_id,'agy:'||new.resolved_session_id)));
+        END""")
     db.execute("""CREATE TABLE IF NOT EXISTS poly_gaps(
         root TEXT NOT NULL,native TEXT NOT NULL,seq INTEGER NOT NULL,
         PRIMARY KEY(root,native,seq))""")
@@ -186,6 +209,7 @@ def append_native(db,root,key,pairs,kind="native"):
             continue
         q=db.execute("""INSERT INTO poly_events(root,native,engine,kind,prompt,reply,stamp)
                       VALUES(?,?,?,?,?,?,?)""",(root,key,split(key)[0],kind,prompt,reply,hs.now_iso()))
+        db.execute("INSERT OR REPLACE INTO poly_native_heads VALUES(?,?,?)",(root,key,q.lastrowid))
         dialogue.index(db,root,q.lastrowid,prompt+"\n"+reply,"原生会话")
 
 
@@ -281,6 +305,7 @@ def finish(db,jid,*,hub_only=False):
         if key:
             db.execute("""INSERT OR IGNORE INTO poly_members(native,root,label,linked,cursor)
                  VALUES(?,?,?,?,?)""",(key,root,e["prompt"][:60],0,"[]"))
+            db.execute("INSERT OR REPLACE INTO poly_native_heads VALUES(?,?,?)",(root,key,e["seq"]))
             context.acknowledge(db,e,key)
             db.execute("""UPDATE poly_members SET ack=max(ack,?),
                 last_main=CASE WHEN ?='say' THEN max(last_main,?) ELSE last_main END WHERE native=? AND root=?""",
@@ -317,7 +342,7 @@ def settle(db):
 def meta(db,r):
     identity=db.execute("SELECT conversation FROM poly_identity WHERE root=?",(r["root"],)).fetchone()
     pending=dialogue.cards(db,r["root"],True)
-    return dict(extra_dirs=inherited_dirs(db,r["root"],r["project"],r["cwd"]),conversation_id=identity[0] if identity else "",requests=pending,pending=len(pending),root=r["root"],owner=r["owner"],version=r["version"],members=[
+    return dict(reply_version=1,extra_dirs=inherited_dirs(db,r["root"],r["project"],r["cwd"]),conversation_id=identity[0] if identity else "",requests=pending,pending=len(pending),root=r["root"],owner=r["owner"],version=r["version"],members=[
         dict(key=m["native"],engine=split(m["native"])[0],label=m["label"],
              step=m["last_main"]<0,last=m["last_main"],ack=m["ack"],linked=bool(m["linked"])) for m in participants(db,r["root"]) if not virtual(m["native"])])
 
@@ -476,8 +501,9 @@ def detail(api,db,p):
         excluded={a[0] for a in db.execute("SELECT seq FROM poly_excluded WHERE root=?",(root,))}
         info["studio"]=studio.overview(db,root,r["project"])
         events=db.execute("""SELECT e.*,j.task_id,j.status AS live,j.model,j.reasoning_effort,j.native_json,
-                     f.id AS fork_job_id, f.status AS fork_status
+                     l.reply_to,l.anchor_seq,f.id AS fork_job_id, f.status AS fork_status
               FROM poly_events e LEFT JOIN jobs j ON e.job=j.id
+              LEFT JOIN poly_reply_links l ON l.job=e.job
               LEFT JOIN jobs f ON f.fork_from_job=j.id AND f.fork_from_job!=''
               WHERE e.root=? ORDER BY e.seq DESC LIMIT ?""",
               (root,limit+1)).fetchall()
@@ -487,6 +513,12 @@ def detail(api,db,p):
         for row in events[:limit]:
             item=dict(row,excluded=row["seq"] in excluded)
             item["status"]=item.pop("live") or item["status"]
+            refs=item.pop("reply_to")
+            anchor=item.pop("anchor_seq")
+            if anchor:
+                item.update(anchor_seq=anchor,anchor_used=item["context_mode"]=="anchor")
+            elif refs:
+                item["reply_to"]=json.loads(refs)
             # Keep the control-plane event separate from its execution-plane
             # session. The UI can open the native transcript on demand without
             # pretending that the summarized Poly reply is the full trace.
@@ -508,6 +540,7 @@ def detail(api,db,p):
                     item["coordination"]=progress
                     item["coordinating"]=item["status"] in ACTIVE and coordinating(db,item["job"])
             listing.append(item)
+        context.add_reply_previews(db,root,listing)
         # Keep workflow navigation on the shared timeline. Only pass stage
         # pointers, never copy step instructions or results into shared context.
         routes={}
@@ -539,6 +572,7 @@ def record(db,jid,spec):
     if (r and r["version"]!=spec["version"]) or (not r and spec["version"]):
         raise ValueError("此对话已在另一个窗口推进，请刷新后再发送")
     assert_available(db,root,root)
+    refs,anchor=context.validate_replies(db,root,spec)
     key=spec["target"]
     if key:assert_available(db,key,root)
     if not r:
@@ -560,15 +594,21 @@ def record(db,jid,spec):
           "queued",until,spec.get("context_mode",""),spec.get("continuation_mode","auto")))
     seq=db.execute("SELECT seq FROM poly_events WHERE job=?",(jid,)).fetchone()[0]
     dialogue.index(db,root,seq,spec["prompt"],"用户")
+    if refs or anchor:
+        db.execute("INSERT INTO poly_reply_links VALUES(?,?,?)",(jid,json.dumps(refs),anchor))
     if spec["kind"]!="native" and spec.get("include",True):
-        context.freeze(db,root,jid,until,spec.get("after_job",""))
-        db.execute("INSERT OR IGNORE INTO poly_inputs VALUES(?,?)",(jid,json.dumps(assets_for_send(db,root,until),ensure_ascii=False)))
+        dep=context.freeze(db,root,jid,until,spec.get("after_job",""))
+        selected=set(refs or ([anchor] if anchor else []))
+        if selected and dep:selected.add(dep)
+        assets=assets_for_send(db,root,until,selected)
+        db.execute("INSERT OR IGNORE INTO poly_inputs VALUES(?,?)",(jid,json.dumps(assets,ensure_ascii=False)))
     db.execute("UPDATE poly_rooms SET version=version+1,updated=? WHERE root=?",(hs.now_iso(),root))
 
 
-def assets_for_send(db,root,until):
+def assets_for_send(db,root,until,selected=None):
     unfinished={r[0] for r in db.execute("SELECT seq FROM poly_events WHERE root=? AND seq<=? AND status!='done'",(root,until))}
-    return [a for a in dialogue.assets(db,root) if not a["excluded"] and a["seq"]<=until and a["seq"] not in unfinished][:20]
+    return [a for a in dialogue.assets(db,root) if not a["excluded"] and a["seq"]<=until and a["seq"] not in unfinished
+            and (not selected or a["seq"] in selected)][:20]
 
 
 def inherited_dirs(db,root,project,cwd,sid="",engine=""):
@@ -613,7 +653,8 @@ def send(api,db,directory,p):
     r=room(db,root)
     if (r["version"] if r else 0)!=p["version"]:
         raise ValueError("此会话已有新进展，请刷新后再发送")
-    spec=dict(p,prompt=text,target=target,continuation_mode=mode)
+    spec=context.pin_legacy_reply(db,root,dict(p,prompt=text,target=target,continuation_mode=mode),target)
+    context.validate_replies(db,root,spec)
     if p["kind"]=="native":spec["include"]=False
     if r:
         pid,cwd=r["project"],r["cwd"]

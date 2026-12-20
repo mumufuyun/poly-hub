@@ -2,15 +2,17 @@ import {coordination,type Coordination} from "./mentions";
 import {keepTarget} from "./controls";
 import {byId,engineIcon,html,icon,markdown,paint,userText} from "./markup";
 import {forkLink} from "./forks";
+import {historySources,quotable,replyAction,type Source} from "./replies";
 import type {ForkLink} from "./model";
 import type {Row} from "./transcript";
 import {engineIds,engines,shortNames,type Engine,type Session,type Dashboard,type Job,type TaskLink} from "./model";
 
 export type Participant={key:string;engine:Engine;label:string;ack:number;last:number;step?:boolean;viewOnly?:boolean;failed?:boolean;clock?:string;linked?:boolean;unavailable?:boolean};
 export type Entry=ForkLink & {can_continue?:boolean;excluded?:boolean;native_delivery?:Job["native_delivery"];coordination?:Coordination;seq:number;native:string;engine:Engine;prompt:string;reply:string;job?:string;task_id?:string;
+  reply_to?:number[];reply_sources?:Source[];anchor_seq?:number;anchor_used?:boolean;
   status:Job["status"];kind:"native"|"origin"|"say"|"call";context_mode?:string;model?:string;reasoning_effort?:string;
   execution?:{engine:Engine;session:string;job?:string;status:Job["status"];trace_available?:boolean}};
-export type Room={extra_dirs?:string[];conversation_id?:string;requests?:import("./dialogue").Decision[];pending?:number;assets?:import("./dialogue").Reference[];studio?:import("./studio").Overview;root:string;version:number;owner:string;members:Participant[];events?:Entry[];more?:boolean;missing?:string[];task_links?:TaskLink[]};
+export type Room={reply_version?:number;extra_dirs?:string[];conversation_id?:string;requests?:import("./dialogue").Decision[];pending?:number;assets?:import("./dialogue").Reference[];studio?:import("./studio").Overview;root:string;version:number;owner:string;members:Participant[];events?:Entry[];more?:boolean;missing?:string[];task_links?:TaskLink[]};
 export type RoomResponse=
   | {poly:Room;revision?:string;unchanged?:false}
   | {root:string;revision:string;unchanged:true};
@@ -22,12 +24,63 @@ export function nativeRow(parent:Session,m:Participant):Session{
   return {...parent,poly:undefined,poly_parent:parent.key,id,key:m.key,short_id:id.slice(0,8),engine:m.engine,title:m.label,
     live_state:"idle",live_detail:"",active_job:null,derived_from:undefined,model:"",reasoning_effort:undefined};
 }
-function replies(e:Entry){
+export const deliveryCaptions={confirm:"等你确认",approved:"正在核对设置",submitting:"正在发送",
+  pending:"等待原会话接收",withdraw:"正在撤回",active:"执行中"};
+
+function hasThread(e:Entry,room:Room){
+  return !!e.native&&e.native.startsWith(e.engine+":")&&!/:poly-[a-f0-9]{32}$/.test(e.native)&&
+    !room.missing?.includes(e.native)&&!!room.members?.some(m=>m.key===e.native&&!m.unavailable);
+}
+// The disclosure and stop control are siblings. A stop click cannot navigate
+// or expand the wrong task, even with multiple runs inside one conversation.
+function runLine(e:Entry,room:Room){
+  const phase=e.native_delivery?.phase;
+  const step=e.coordination?.steps[0];
+  const engine=step?.engine||e.engine;
+  const id=step?.job||e.job;
+  const state=step?.status||e.status;
+  const target=step?(step.sid?engine+":"+step.sid:""):hasThread(e,room)?e.native:"";
+  const model=[step?.model||(!step&&e.model),step?.reasoning_effort||(!step&&e.reasoning_effort)].filter(Boolean).join(" · ");
+  const caption=phase?deliveryCaptions[phase]:state==="queued"?"等待执行":"执行中";
+  const label=step?.task&&state==="running"?step.task:caption;
+  const controls="run-details-"+e.seq;
+  const external=phase==="active";
+  return html`<div class="poly-answer" data-seq="${e.seq}">
+    <div class="run-shell">
+      <div class="run-line">
+        <button type="button" class="run-toggle ${step?"at-row":""}" data-action="run-toggle" data-id="${id}"
+                aria-expanded="false" aria-controls="${controls}" title="展开执行详情" aria-description="执行详情">
+          ${engineIcon(engine,16)}<b>${engines[engine]}</b><i class="status ${state}" aria-hidden="true"></i>
+          <span class="run-caption clip" role="status">${label}</span>${icon("right",14)}
+        </button>
+        ${id&&html`<div class="turn-actions" data-turn-job="${id}" data-turn-title="${(step?.task||e.prompt).slice(0,80)}"
+          data-turn-stop="${phase==="withdraw"?"":e.job||id}" data-native-stop="${String(external)}" data-turn-after="${e.job||id}"
+          data-stop-label="${phase==="pending"||phase==="submitting"?"撤回":""}" data-turn-active></div>`}
+      </div>
+      <div id="${controls}" class="run-details" hidden>
+        ${external&&html`<p class="run-help" role="status" hidden>这轮由 Codex 控制。请在 Codex 客户端打开对应会话，点击停止。</p>`}
+        <p class="run-update" hidden>${step?.task}</p>
+        <div class="run-meta">
+          <time class="timer" hidden></time>
+          ${model&&html`<span>${model}</span>`}
+          ${target&&html`<button type="button" data-action="${step?"at-visit":"poly-native"}" data-id="${target}">查看原生会话 ${icon("right",12)}</button>`}
+          ${id&&html`<button type="button" data-action="job" data-id="${id}">执行记录 ${icon("right",12)}</button>`}
+        </div>
+      </div>
+    </div>
+    ${step&&e.job&&html`<div class="turn-actions" data-turn-job="${e.job}" data-turn-title="${e.prompt.slice(0,80)}"></div>`}
+  </div>`;
+}
+function replies(e:Entry,room:Room){
   const working=["queued","running"].includes(e.status);
   const phase=e.native_delivery?.phase;
   const step=e.coordination?.steps[0];
   const delegateActive=e.coordination?.steps.length===1&&step?.job&&["queued","running","waiting"].includes(step.status);
-  const stopLabel=phase==="active"?"请在 Codex 原会话停止":phase==="pending"||phase==="submitting"?"撤回":
+  if(working&&phase!=="confirm"&&(!e.coordination||
+    (delegateActive&&e.coordination.phase==="working"&&step?.status!=="waiting"&&!step?.error&&!step?.denied&&!step?.retry?.length))){
+    return runLine(e,room);
+  }
+  const stopLabel=phase==="pending"||phase==="submitting"?"撤回":
     phase==="confirm"?"取消发送":e.coordination?"停止协作":"停止";
   const contextLabel=e.context_mode === "handoff" ? "摘要交接" :
     e.context_mode === "fork" ? "复制会话" : e.context_mode === "new" ? "新会话" :
@@ -44,18 +97,18 @@ function replies(e:Entry){
       ${contextLabel&&html`<span class="poly-context" title="${contextLabel}">${contextLabel}</span>`}
       ${modelLabel&&html`<span class="poly-model clip" title="${modelLabel}">${modelLabel}</span>`}
       ${e.can_continue&&html`<button class="resume-original" data-action="continue-stopped" data-id="${e.job}">${icon("right",12)} 继续原指令</button>`}
-      ${working&&!e.coordination&&html`<span class="poly-working">${e.status==="queued"?"等待执行":"执行中"}</span>`}
       ${e.fork_job_id?forkLink(e):e.status==="failed"&&html`<button data-action="job" data-id="${e.job}">执行失败 ${icon("right",12)}</button>`}
       ${e.status==="cancelled"&&html`<span>已停止</span>`}
     </div>`}
     ${e.job&&html`<div class="turn-actions" data-turn-job="${e.job}" data-turn-title="${e.prompt.slice(0,80)}"
-      data-turn-stop="${phase==="withdraw"?"":e.job}" data-stop-label="${stopLabel}" data-stop-disabled="${String(phase==="active")}"
+      data-turn-stop="${phase==="withdraw"?"":e.job}" data-stop-label="${stopLabel}" data-native-stop="${String(phase==="active")}"
       data-turn-confirm="${phase==="confirm"?e.job:""}" ${working&&!delegateActive&&"data-turn-active"}></div>`}
     ${!e.fork_job_id&&e.reply&&html`<div class="prose assistant" data-anchor="${e.status==="done"?"p:"+e.seq+":a":""}">${markdown(e.reply)}</div>`}
+    ${room.reply_version===1&&quotable(e)&&replyAction(e)}
   </div>`;
 }
-function prompt(e:Entry){
-  return html`<article class="user" data-anchor="p:${e.seq}:q">${userText(e.prompt)}</article>`;
+function prompt(e:Entry,room:Room){
+  return html`<article class="user" data-anchor="p:${e.seq}:q">${historySources(e,room)}${userText(e.prompt)}</article>`;
 }
 export function timeline(room:Room):Row[]{
   const groups:Entry[][]=[];
@@ -68,24 +121,24 @@ export function timeline(room:Room):Row[]{
   for(const g of groups){
     const e=g[0];
     if(e.kind!=="native"){
-      output.push({key:"q:"+e.seq,signature:e.prompt,render:()=>prompt(e)},
-        {key:"p:"+e.seq,signature:JSON.stringify(e),render:()=>replies(e)});
+      output.push({key:"q:"+e.seq,signature:JSON.stringify([e.prompt,e.reply_to,e.reply_sources]),render:()=>prompt(e,room)},
+        {key:"p:"+e.seq,signature:JSON.stringify([e,hasThread(e,room),room.reply_version]),render:()=>replies(e,room)});
       continue;
     }
     // The oldest entry can fall off the page on every refresh. The newest
     // one stays in the next window as long as these two groups overlap.
     const last=g.at(-1)!;
-    output.push({key:"native:"+last.seq,signature:JSON.stringify(g),native:g.map(x=>x.seq),
+    output.push({key:"native:"+last.seq,signature:JSON.stringify([g,room.reply_version]),native:g.map(x=>x.seq),
       render:()=>html`<details class="native-turns" data-origin="${e.seq}">
       <summary>${engineIcon(e.engine,16)}${engines[e.engine]} 原生记录 · ${g.length} 轮${e.excluded&&" · 已排除"}<span class="native-outline clip">${last.prompt.split("\n")[0]}</span></summary>
-      <button class="context-option" data-action="exclude-turns" data-id="${g.map(x=>x.seq).join(",")}">${e.excluded?"已排除 · 恢复共享":"从后续共享中排除"}</button><div class="native-full">${g.map(x=>[prompt(x),replies(x)])}</div></details>`});
+      <button class="context-option" data-action="exclude-turns" data-id="${g.map(x=>x.seq).join(",")}">${e.excluded?"已排除 · 恢复共享":"从后续共享中排除"}</button><div class="native-full">${g.map(x=>[prompt(x,room),replies(x,room)])}</div></details>`});
   }
   if(!room.events)output.push({key:"sync",signature:"",render:()=>html`<p class="empty">正在同步会话…</p>`});
   return output;
 }
 
 export function targetPicker(data:Dashboard,room:Room|undefined,root:string,project:string,
-                             engine:Engine,choice:string|undefined,turns?:{role:string;text:string}[],withTeam=false,busy=false){
+                             engine:Engine,choice:string|undefined,turns?:{role:string;text:string}[],withTeam=false,busy=false,quoting=false){
   // Count only native threads of this assistant in this conversation. Project
   // candidates and the new-thread action must never make the picker appear.
   const members=room?.members||[];
@@ -93,7 +146,8 @@ export function targetPicker(data:Dashboard,room:Room|undefined,root:string,proj
   const native=members.filter(m=>m.engine===engine&&!m.unavailable&&!room?.missing?.includes(m.key)&&
     !/:poly-[a-f0-9]{32}$/.test(m.key)).sort((a,b)=>b.last-a.last);
   const ready=data.turns_version===1?native:native.filter(m=>!summary?.busy_natives?.includes(m.key));
-  const show=!!room?.events&&(!busy||data.turns_version===1)&&ready.length>1;
+  const show=!!room?.events&&(!busy||data.turns_version===1)&&(ready.length>1||
+    (quoting&&ready.length===1&&!!choice&&!ready.some(m=>m.key===choice)));
   // A temporarily busy primary thread still has its native queue. Do not
   // switch an automatic continuation to a new thread just because it is busy.
   const linked=!show&&choice===undefined&&!ready.some(m=>!m.step)?native:ready;

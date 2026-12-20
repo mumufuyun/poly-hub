@@ -78,7 +78,7 @@ export const shell = html`
         <button id="poll" data-action="poll" aria-pressed="true">${icon("pulse",16)}自动同步<i aria-hidden="true"></i></button>
         <button data-action="scan">${icon("scan",16)}扫描本地目录</button>
         <button data-action="reset">${icon("refresh",16)}重置默认分类</button>
-        <small id="hub-version">Poly Hub 2.5.1</small>
+        <small id="hub-version">Poly Hub 2.6.0</small>
       </div>
     </footer>
   </aside>
@@ -159,6 +159,7 @@ export const shell = html`
       <section id="turn-queue" class="column" aria-label="待发消息" aria-live="polite" hidden></section>
       <div class="reply">
         <form id="continue-form" class="composer column">
+          <div id="reply-quotes" aria-label="引用的回复" role="group" aria-live="polite" hidden></div>
           <div id="turn-destination" role="status" hidden></div>
           <div class="at-chips" hidden></div>
           <textarea rows="1" name="prompt" placeholder="输入追问或下一步指令…" aria-label="执行指令" required></textarea>

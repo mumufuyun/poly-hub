@@ -71,7 +71,13 @@ def handle(api,db,directory,p):
         if tag:prompt=prompt[:match.end()]+" "+prompt[tag.end():].lstrip(" ")
     prompt=prompt.strip()
     if not MARKS.sub("",prompt).strip(" ，。:：、"):raise ValueError("请补充要交给助手的任务")
-    spec=dict(p,kind="say",prompt=prompt,mention=seats,routes=modes,context_mode="mentions")
+    # A targeted reply is a one-turn call. The summary must not replace
+    # the permanent lead, even when it goes to a different assistant.
+    if p.get("kind","say") not in ("say","call"):raise ValueError("请在主会话中发起 @ 协作")
+    if not key and (p.get("reply_to") or p.get("anchor_seq")):
+        raise ValueError("新会话不能引用其他对话的回复")
+    kind="call" if key and (p.get("kind")=="call" or p.get("reply_to")) else "say"
+    spec=dict(p,kind=kind,prompt=prompt,mention=seats,routes=modes,context_mode="mentions")
     if "retry_graph" in p or str(p.get("token","")).startswith("mention-retry:"):raise ValueError("无效协作请求")
     if key:
         if p.get("cwd") or p.get("extra_dirs"):raise ValueError("已有会话沿用当前工作目录")
@@ -103,28 +109,38 @@ def bind(db,jid,spec):
     db.execute("INSERT INTO poly_leads(job,phase) VALUES(?,'delegating')",(jid,))
     if spec.get("retry_graph"):
         graph=spec["retry_graph"]
+        check_replies(db,graph)
         gid="at-"+uuid.uuid4().hex
         studio.save_run(db,dict(spec,action="mention",mode="shared",prompt=graph["original"]),
                         gid,graph,"",job["cwd"],{})
         db.execute("INSERT INTO studio_parts(job,run,position,role) VALUES(?,?,0,'lead')",(jid,gid))
         return
     context={}
-    if spec.get("include",True):
+    selected,anchor=poly_context.reply_binding(db,jid)
+    material=poly_context.reply_material(db,jid)
+    if material:
+        # A reply already includes the selected decision(s) and dependency.
+        # Do not concatenate arbitrary recent turns, including late summaries.
+        context["指定回复"]=material
+    elif spec.get("include",True):
         msgs,_=studio.frame(db,dict(root=root,version=room["version"],exclude=jid),room,None)
-        notes=studio.memory(db,root,room["project"])
         if msgs:context["近期消息"]=msgs
         dep=poly_context.dependency(db,root,spec.get("after_job"),2**63-1)
         if dep and not any(text==dep["reply"] for _,text in msgs):
             context["指定前序结果"]=workflow.compact(dep["reply"],4500)
-        if notes:context["有效记忆"]=notes
         decisions=[row[0] for row in db.execute("""SELECT r.answer FROM poly_requests r JOIN poly_events e ON e.job=r.lead
             WHERE r.root=? AND r.kind='ask' AND r.state='answered' AND e.status='done'
             AND e.seq NOT IN (SELECT seq FROM poly_excluded WHERE root=?) ORDER BY e.seq DESC,r.rowid DESC LIMIT 5""",(root,root))]
         if decisions:context["近期用户决定"]=[workflow.compact(x,500) for x in decisions[::-1]]
+    if spec.get("include",True):
+        notes=studio.memory(db,root,room["project"])
+        if notes:context["有效记忆"]=notes
     assets=dialogue.inputs(db,jid)
     if assets:context["会话材料引用"]=[{k:x[k] for k in ("url","revision","title")} for x in assets]
-    threads=mention_routes.freeze(db,spec,spec["mention"])
+    sources=reply_threads(db,root,selected or [anchor]) if selected or anchor else None
+    threads=mention_routes.freeze(db,spec,spec["mention"],sources)
     data=dict(seats=spec["mention"],threads=threads,shared=context,steps=[])
+    if material:data["reply_source"]=jid
     gid="at-"+uuid.uuid4().hex
     studio.save_run(db,dict(spec,action="mention",mode="shared"),gid,data,"",job["cwd"],{})
     db.execute("INSERT INTO studio_parts(job,run,position,role) VALUES(?,?,0,'lead')",(jid,gid))
@@ -149,6 +165,29 @@ def job_list(db,gid):
             if not old or int(pos) in jobs:raise ValueError("原步骤记录已发生变化")
             jobs[int(pos)]=dict(old,reused=True)
     return jobs
+
+
+def check_replies(db,data):
+    # Retries keep the original reference, never the current last message.
+    source=data.get("reply_source")
+    if source and poly_context.reply_material(db,source)!=data["shared"]["指定回复"]:
+        raise ValueError("引用的回复已变化，请重新选择")
+
+
+def reply_threads(db,root,selected):
+    """Only offer the selected turns' actual workers and summary threads."""
+    keys=[]
+    for seq in selected:
+        row=db.execute("""SELECT e.native,p.run FROM poly_events e LEFT JOIN studio_parts p
+            ON p.job=e.job AND p.role='lead' WHERE e.root=? AND e.seq=? AND e.status='done'""",
+            (root,seq)).fetchone()
+        if not row:raise ValueError("引用的回复已变化，请重新选择")
+        if row["run"]:
+            for step in job_list(db,row["run"]).values():
+                if step["role"]=="delegate" and step["status"]=="done" and step["sid"]:
+                    keys.append(step["engine"]+":"+step["sid"])
+        if row["native"]:keys.append(row["native"])
+    return list(dict.fromkeys(keys))
 
 
 def lookup(db,jid):
@@ -235,6 +274,9 @@ def retry(api,db,directory,p):
         spec=dict(root=root,kind="say" if target==room["owner"] else "call",target=target,engine=lead["engine"],
                   version=p["version"],project_id=run["project"],prompt=title,mention=data["seats"],
                   context_mode="mentions",include=False,token=retry_key(jid),retry_graph=data)
+        if data.get("reply_source"):
+            refs,_=poly_context.reply_binding(db,data["reply_source"])
+            if refs:spec.update(reply_to=refs,kind="call")
         return api.spawn_job(db,directory,engine=lead["engine"],session_id=poly.split(target)[1] if target else "",
             project_id=run["project"],cwd=lead["cwd"],extra_dirs=json.loads(lead["extra_dirs_json"]),
             model=lead["model"],reasoning_effort=lead["reasoning_effort"],prompt=title,poly_spec=spec)
@@ -399,7 +441,12 @@ def claim_summary(db,lead,run,sid):
                 if not poly.member(db,key):raise ValueError("原生会话已解除关联，未发送汇总")
             if not poly.session_busy(db,lead["engine"],sid,jid):
                 db.execute("UPDATE poly_leads SET phase='summary' WHERE job=?",(jid,))
-                return
+                # Keep using the existing thread, but label a delayed summary
+                # without copying the intervening foreground turn into it.
+                return bool(sid and db.execute("""SELECT 1 FROM poly_events current
+                    JOIN poly_events newer ON newer.root=current.root AND newer.seq>current.seq
+                    WHERE current.job=? AND newer.native=? AND newer.status='done' LIMIT 1""",
+                    (jid,key)).fetchone())
             db.execute("UPDATE poly_leads SET phase='ready' WHERE job=? AND phase='delegating'",(jid,))
         # A separate process can cancel this job or answer a pending native
         # approval while we wait. Keep polling read-only until the thread frees.
@@ -424,6 +471,7 @@ def execute(db,directory,lead,run,execute_one):
         with db:
             db.execute("BEGIN IMMEDIATE")
             ensure_active(db,lead["id"])
+            check_replies(db,data)
             planner=enqueue(db,directory,lead,run,-1,dict(lead),plan_prompt(run,data),"context")
         execute_one(directory,planner)
         ensure_active(db,lead["id"])
@@ -438,6 +486,7 @@ def execute(db,directory,lead,run,execute_one):
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 ensure_active(db,lead["id"])
+                check_replies(db,data)
                 jobs=job_list(db,run["id"])
                 launch=[];before=len(todo)
                 waiting_on=[]

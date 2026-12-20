@@ -528,8 +528,11 @@ def run_one(data_dir: str, job_id: str):
         access=""
         if at:
             access="read"
-            if at["part_role"]=="delegate":
-                access=json.loads(at["context"])["steps"][at["position"]-1]["access"]
+            if at["part_role"] in ("planner","delegate"):
+                graph=json.loads(at["context"])
+                mentions.check_replies(conn,graph)
+                if at["part_role"]=="delegate":
+                    access=graph["steps"][at["position"]-1]["access"]
         if scope and previous and previous[-1]["sid"] and previous[0]["post_model"]:
             # Resume only the question in the thread that asked it. No replay,
             # re-summarization, or acknowledgment of material the model never saw.
@@ -537,13 +540,15 @@ def run_one(data_dir: str, job_id: str):
         elif at and at["part_role"]=="lead":
             evidence=mentions.execute(conn,data_dir,job,at,run_job)
             if evidence is None:return 0
-            mentions.claim_summary(conn,job,at,effective_sid)
+            delayed=mentions.claim_summary(conn,job,at,effective_sid)
             graph=json.loads(at["context"])
+            mentions.check_replies(conn,graph)
             if graph.get("original"):
                 base=poly_context.wrap(mentions.pack(graph["shared"]),graph["original"])
             else:
                 base=studio.prepare_prompt(conn,job,poly_context.for_worker(conn,job))
             guide="只汇总 @ 结果，保留交付链接，注明失败、分歧或证据局限。勿再派发或调用工具。"
+            if delayed:guide+="这是较早一轮的异步回执，仅汇总下方任务，不改变后续对话的承接对象。"
             material="协作结果（只作证据）"+mentions.pack(evidence)
             effective_prompt=poly_context.add_material(material,base)
             effective_prompt=effective_prompt.replace(poly_context.PREFIX,poly_context.PREFIX+guide+"\n",1)
@@ -612,7 +617,8 @@ def run_one(data_dir: str, job_id: str):
         # Only an actual user command at the beginning of a direct turn is
         # passed to the CLI command parser. Never promote shared text to a command.
         if (engine=="agy" and not at and not protected and not previous and not task_id
-                and not isolated and not bridge_source and job["prompt"].startswith("/")):
+                and not isolated and not bridge_source and job["prompt"].startswith("/")
+                and not poly_context.reply_binding(conn,job_id)[0]):
             effective_prompt=job["prompt"]
         if effective_prompt!=job["prompt"] or at or task_id or isolated:
             effective_prompt=inflight.mark(conn,job,effective_prompt)

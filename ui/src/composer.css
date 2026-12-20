@@ -200,3 +200,35 @@
   #new-task,#new-task.arranging { padding-block:12px; }
   .new-box > textarea { min-height:54px; }
 }
+
+/* Reply to a result in the main conversation. The draft keeps its own sources. */
+#transcript .quote-reply, .quote-history button, #reply-quotes button {
+  display:flex; align-items:center; gap:5px; min-height:26px; padding:2px 6px;
+  min-width:0; max-width:100%; border-radius:7px; font-size:12px; line-height:1.45;
+  font-weight:450; color:var(--sub); background:transparent; text-align:left; justify-content:flex-start;
+}
+#transcript .quote-reply {margin:4px 0 -4px -5px}
+#transcript .quote-reply[aria-pressed=true] {color:var(--brand); background:var(--accent-bg)}
+#transcript .quote-reply:hover,.quote-history button:hover,#reply-quotes button:hover {background:var(--hover); color:var(--ink)}
+.quote-history {
+  display:grid; gap:1px; border-left:2px solid var(--border); padding-left:4px;
+  margin:0 0 6px; max-width:min(42ch,100%); white-space:normal; grid-template-columns:minmax(0,1fr);
+}
+#reply-quotes {
+  display:flex; flex-wrap:wrap; gap:5px; min-width:0; max-height:min(15vh,128px);
+  overflow:auto; margin:1px 0 5px; padding:1px 2px; overscroll-behavior:contain;
+}
+#reply-quotes .quote-chip {
+  display:flex; align-items:center; border-radius:8px; max-width:100%;
+  min-width:0; background:var(--soft); flex:1 1 245px; overflow:hidden;
+}
+#reply-quotes .quote-chip:only-child {flex-basis:100%}
+#reply-quotes .quote-chip button:first-child {flex:1;gap:8px;color:var(--ink);min-height:30px;padding-inline-start:9px}
+#reply-quotes .quote-chip button:last-child {flex:none;min-width:28px;justify-content:center}
+#reply-quotes .quote-chip .clip:first-of-type {flex:none;max-width:56%}
+#reply-quotes .quote-excerpt {color:var(--sub); padding-left:8px; border-left:1px solid var(--border)}
+#reply-quotes .quote-missing {color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+#reply-quotes svg,.quote-history svg {flex:none}
+#transcript .quote-found {scroll-margin-top:42px;animation:find-reply 1.6s ease-out}
+@keyframes find-reply {from{background:var(--hover)} to{background:transparent}}
+@media(prefers-reduced-motion:reduce){#transcript .quote-found {animation:none}}

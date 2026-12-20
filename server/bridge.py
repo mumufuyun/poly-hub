@@ -1588,6 +1588,11 @@ def spawn_job(
         if prior:
             same = (prior["engine"] == eng and prior["prompt"] == prompt and
                     prior["session_id"] == session_id and prior["task_id"] == task_id)
+            if same and poly_spec and not poly_spec.get("new_room"):
+                previous=conn.execute("SELECT root,kind FROM poly_events WHERE job=?",(prior["id"],)).fetchone()
+                refs,anchor=poly.context.reply_binding(conn,prior["id"])
+                same=(previous and previous["root"]==poly_spec["root"] and previous["kind"]==poly_spec["kind"]
+                      and refs==poly_spec.get("reply_to",[]) and (refs or anchor==poly_spec.get("anchor_seq",0)))
             if not same:
                 raise ValueError("同一派发标识对应的请求内容已变化，请生成新的派发标识")
             return {"ok": True, "deduplicated": True, "job": hs.row_to_job(prior)}

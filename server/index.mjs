@@ -650,6 +650,10 @@ registerAppOnlyTool(server,"app_open_reference","Open a link the user clicked in
   target:z.string().min(1).max(8192),cwd:z.string().max(4096).optional()
 }).strict(),args=>openReference(args));
 
+const replyFields={
+  reply_to:z.array(z.number().int().positive()).min(1).max(8).optional(),
+  anchor_seq:z.number().int().positive().optional()
+};
 const mentionChoice={engine:engineId,model:z.string().max(180).optional(),reasoning_effort:z.string().max(50).optional()};
 privateAction("app_mention_preferences","Read or change per-agent defaults for mentions",z.object({
   action:z.enum(["get","save"]),revision:z.number().int().nonnegative().optional(),
@@ -662,6 +666,8 @@ privateAction("app_mention_retry","Retry one confirmed step and optionally its u
 }).strict(),"mention-retry");
 privateAction("app_mention_send","Coordinate the agents named in a single message and return to the lead",z.object({
   workspace_approval: legacyWorkspaceApproval,
+  ...replyFields,kind:z.enum(["say","call"]).optional(),
+  continuation_mode:z.enum(["auto","reuse","new","fork"]).optional(),
   ...mentionChoice,root:z.string().min(1).max(500).optional(),project_id:z.string().min(1),target:z.string().default(""),
   version:z.number().int().nonnegative().default(0),include:z.boolean().default(true),
   cwd:z.string().optional(),extra_dirs:z.array(z.string()).max(16).optional(),
@@ -691,7 +697,7 @@ privateAction("app_poly_detail", "Sync public turns of a linked Poly conversatio
 }).strict(),"poly-detail");
 privateAction("app_poly_send", "Send one turn, switch assistant or make a one-off call", z.object({
   workspace_approval: legacyWorkspaceApproval,
-  root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
+  ...replyFields,root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
   version:z.number().int().nonnegative(),kind:z.enum(["say","call","native"]),
   continuation_mode:z.enum(["auto","reuse","new","fork"]).default("auto"),
   prompt:z.string().max(48000).regex(/\S/),include:z.boolean().optional(),

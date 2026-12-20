@@ -33,6 +33,7 @@ const paths = {
   down: "m6 9 6 6 6-6",
   right: "m9 6 6 6-6 6",
   close: "M6 6l12 12M6 18 18 6",
+  reply: "M9 5 3 11l6 6M3 11h9a8 8 0 0 1 8 8",
   check: "m4 12 5 5L20 6",
   refresh: "M20 11a8 8 0 1 0-2 6M20 5v6h-6",
   folder: "M2.5 7V6a2 2 0 0 1 2-2h5l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V7ZM3 9h18",

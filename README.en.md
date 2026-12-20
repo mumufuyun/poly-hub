@@ -6,6 +6,10 @@ Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions toget
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
 
+## 2.6.0
+
+Select **回复** under an answer to continue in the native session that produced it. Select up to eight answers for the lead assistant to consider together. You can switch assistants, start a fresh session or use `@` before sending. Quoted replies provide context and grant no additional permissions.
+
 ## 2.5.1
 
 The sidebar groups main and independent native sessions by project. Expand a main conversation to see its linked sessions. Edit or withdraw queued messages while a session is busy.
