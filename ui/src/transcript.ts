@@ -1,8 +1,8 @@
 import {displayText} from "./display";
 import {timeline} from "./poly";
-import {html, markdown, userText} from "./markup";
+import {html, icon, markdown, userText} from "./markup";
 import type {Fragment} from "./html";
-import {promptText, type Detail, type Job, type JobSummary} from "./model";
+import {promptText, type Detail, type Job, type JobSummary, type TraceEvent} from "./model";
 
 // A row has one root element. Keys and signatures live only in the active
 // reader, never in DOM attributes, local storage, or the session database.
@@ -15,6 +15,8 @@ export type Row = {
 };
 
 export function answer(text: string,anchor="") {
+  const request=text.match(/^HUB_(?:ASK|MATERIAL)\s*[:：]\s*([\s\S]+)$/);
+  if(request)try{text=JSON.parse(request[1]).question||request[1]}catch{text=request[1]}
   return html`<article class="assistant prose" data-anchor="${anchor}">${markdown(text)}</article>`;
 }
 
@@ -58,6 +60,28 @@ function promptRow(text:string,index?:number,offset=0):Row{
   return {key:index===undefined?"pending":"user:"+(index+offset),signature:text,
     anchors:index===undefined?undefined:[index],
     render:()=>question(text,index===undefined?"":"n:"+index)};
+}
+
+function traceLabel(kind:string){
+  return ({reasoning:"推理",tool_call:"工具调用",tool_result:"工具结果",permission:"权限请求",
+    file_change:"文件变更",error:"错误",status:"状态"} as Record<string,string>)[kind]||kind;
+}
+
+function traceRow(events:TraceEvent[],page?:Detail["trace_page"]):Row{
+  const counts=new Map<string,number>();
+  events.forEach(e=>counts.set(e.kind,(counts.get(e.kind)||0)+1));
+  const summary=[...counts].map(([kind,n])=>`${traceLabel(kind)} ${n}`).join(" · ");
+  const count=page?.total&&page.total>events.length?`最近 ${events.length} / ${page.total} 条`:`${events.length} 条`;
+  return {key:"native-trace",signature:JSON.stringify([events,page]),render:()=>html`<details class="native-trace">
+    <summary>${icon("log",14)}完整执行轨迹 · ${count}<span class="trace-summary clip">${summary}</span></summary>
+    <div class="trace-events">${events.map((e,i)=>{
+      const body=[e.text,e.input&&`输入\n${e.input}`,e.output&&`输出\n${e.output}`,e.path&&`路径\n${e.path}`].filter(Boolean).join("\n\n");
+      const title=[traceLabel(e.kind),e.name,e.status].filter(Boolean).join(" · ");
+      return html`<details class="trace-event trace-${e.kind}" data-index="${i}">
+        <summary><span>${title}</span><time>${e.at||""}</time></summary>
+        ${body&&html`<pre>${userText(body)}</pre>`}
+      </details>`;
+    })}</div></details>`};
 }
 
 // Native readers expose offsets within a sliding window of turns. Vote with
@@ -126,6 +150,7 @@ export function transcript(detail?:Detail,job?:Job,continuation?:JobSummary,offs
     }
   });
   if(pending)output.push(promptRow(continuation.prompt));
+  if(detail.trace?.length)output.push(traceRow(detail.trace,detail.trace_page));
   if(!output.length)output.push({key:"empty",signature:"",render:()=>html`<p class="empty">暂无可读取的对话</p>`});
   return output;
 }

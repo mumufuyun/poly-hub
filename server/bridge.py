@@ -19,11 +19,14 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-import studio, mentions
+import studio, mentions, session_library, inflight
 import runtime_options as options
 import workflow
 import relay
 import collaboration
+import codex_native
+import live_input
+import turns
 import poly
 import os
 import transcript
@@ -70,6 +73,14 @@ def is_noise_dir(path_str: str) -> bool:
     return not p.exists() or not p.is_dir()
 
 
+def project_path(path):
+    """Compare macOS temp directory aliases without changing actual launch paths."""
+    value = path.rstrip("/")
+    if sys.platform == "darwin" and value.startswith(("/var/", "/tmp/")):
+        return "/private" + value
+    return value
+
+
 def normalize_session_cwds(sess: dict) -> list[str]:
     raw = sess.get("cwd") or sess.get("workspace") or ""
     if not raw:
@@ -85,7 +96,7 @@ def normalize_session_cwds(sess: dict) -> list[str]:
 def load_projects(conn: sqlite3.Connection, include_hidden: bool = False) -> list[dict]:
     clause = "" if include_hidden else "WHERE hidden = 0"
     rows = conn.execute(
-        f"SELECT * FROM projects {clause} ORDER BY sort_order ASC, created_at ASC"
+        f"{hs.PROJECT_SELECT} {clause} ORDER BY sort_order ASC, created_at ASC"
     ).fetchall()
     return [hs.row_to_project(r) for r in rows]
 
@@ -414,6 +425,28 @@ def fetch_all_sessions(limit_per_engine: int = 60, include_pings: bool = False) 
     return sessions, errors
 
 
+def _name_match(projects, engine, names):
+    """Use specific rules first. A tie must not depend on project display order."""
+    def matches(rule):
+        return {p["id"] for p in projects if any(
+            key(value) in wanted for value in rule(p) if value.strip())}
+    key = (lambda n:n.strip()) if engine=="agy" else (lambda n:n.strip().casefold())
+    wanted = {key(n) for n in names if isinstance(n,str) and n.strip()}
+    if not wanted:
+        return ""
+    scopes = [lambda p:p.get("harness_projects",{}).get(engine,p.get(engine+"_projects",[])),
+              lambda p:p.get("harness_projects",{}).get("all",[])]
+    if engine=="codex":
+        # Before 2.0.3 Antigravity names also matched Codex. Do not extend
+        # that implicit fallback to new names or use it to launch any agent.
+        scopes.append(lambda p:p.get("legacy_codex_aliases",p.get("agy_projects",[])))
+    for scope in scopes:
+        hits = matches(scope)
+        if hits:
+            return next(iter(hits)) if len(hits)==1 else ""
+    return ""
+
+
 def classify_session(
     sess: dict,
     projects: list[dict],
@@ -444,39 +477,40 @@ def classify_session(
             if agy_proj and agy_proj in proj["agy_projects"]:
                 return proj["id"], False
 
-    # 3. Exact Antigravity project match
-    if sess.get("engine") == "agy" and agy_proj:
-        for proj in projects:
-            if agy_proj in proj["agy_projects"]:
-                return proj["id"], False
-
-    # 4. Exact Codex project assignment match (from Codex Desktop local-projects / sidebar)
-    codex_names = [n.strip().lower() for n in (sess.get("codex_projects") or []) if str(n).strip()]
-    if codex_names:
-        for proj in projects:
-            targets = {
-                x.strip().lower()
-                for x in (proj.get("codex_projects") or []) + (proj.get("agy_projects") or [])
-                if str(x).strip()
-            }
-            if any(cn in targets for cn in codex_names):
-                return proj["id"], False
+    # Native project names have precedence over inferred working directories.
+    engine = sess.get("engine")
+    names = list(sess.get("codex_projects") or []) if engine=="codex" else []
+    if agy_proj and not sess.get("is_scheduled"):
+        names.append(agy_proj)
+    match = _name_match(projects,engine,names)
+    if match:
+        return match, False
 
     # Prefer the longest matching directory.
     best_pid = ""
     best_len = -1
+    comparable = [project_path(c) for c in cwds]
     for proj in projects:
         for pcwd in proj["cwds"]:
-            pnorm = pcwd.rstrip("/")
+            pnorm = project_path(pcwd)
             if not pnorm:
                 continue
-            for scwd in cwds:
+            for scwd in comparable:
                 if scwd == pnorm or scwd.startswith(pnorm + "/"):
                     if len(pnorm) > best_len:
                         best_len = len(pnorm)
                         best_pid = proj["id"]
     if best_pid:
         return best_pid, False
+
+    # The two directory-based local adapters do not currently expose project names.
+    # Only match the exact leaf, never a parent segment, title or approximate path.
+    if engine in ("kimi","deepseek") and not names:
+        leaves = [Path(c).name for c in cwds if Path(c).is_absolute()
+                  and c not in {"/", "/tmp", "/private/tmp", str(Path.home())}]
+        match = _name_match(projects,engine,leaves)
+        if match:
+            return match, False
 
     # 6. Keyword match ordered by specificity
     haystack = f"{sess.get('title', '')} {sess.get('preview', '')}".lower()
@@ -667,7 +701,8 @@ def enrich_sessions(
     overrides: dict[str, dict],
 ) -> list[dict]:
     active_jobs = conn.execute(
-        "SELECT id, task_id, engine, session_id, resolved_session_id, status, started_at, created_at, prompt FROM jobs WHERE status IN ('queued', 'running')"
+        "SELECT id, task_id, engine, session_id, resolved_session_id, status, started_at, created_at, prompt FROM jobs WHERE status IN ('queued', 'running') "
+        "AND NOT EXISTS(SELECT 1 FROM poly_leads p WHERE p.job=jobs.id AND p.phase!='summary')"
     ).fetchall()
     # Only conflict recovery needs to distinguish an unstarted reply. Do not
     # count every character in a successful answer on each sidebar refresh.
@@ -739,6 +774,7 @@ def enrich_sessions(
         if child != row["root"] and child not in fork_parents:
             fork_parents[child]=row["root"]
             branch_info[child]=row
+    executions = studio.execution_links(conn)
     derived_map, workflow_primary_active = collect_derived_sessions(conn)
     raw_by_key = {f"{s['engine']}:{s['id']}": s for s in raw_sessions}
 
@@ -760,6 +796,17 @@ def enrich_sessions(
         key = f"{sess['engine']}:{sess['id']}"
         pref = prefs.get(key, {})
         original_title=heading=transcript.clean(sess.get("title"))[:160]
+        execution = executions.get(key)
+        if execution and (key in fork_parents or key in overrides or pref.get("pinned") or pref.get("alias")):
+            execution = None
+        if execution:
+            if execution["project"] in proj_name_map:
+                pid=execution["project"]
+            pos=execution["position"]+(0 if execution["kind"]=="mention" else 1)
+            label="汇总" if execution["role"]=="summary" else (
+                f"并行方案 {pos}" if execution["kind"]=="parallel" else f"第 {pos} 步")
+            heading=LABELS[sess["engine"]]+" · "+label
+            original_title=heading
         if key in branch_info:
             branch=branch_info[key]
             if key not in overrides and branch["project"] in proj_name_map:
@@ -780,7 +827,7 @@ def enrich_sessions(
         bridge_info = None
         workflow_active = None
         updated_str = sess.get("updated") or ""
-        updated_ts = ar.parse_timestamp(updated_str)
+        updated_ts = poly.display_time(updated_str)
         if sess["engine"] == "agy" and sess.get("store") == "agy-app":
             b = bridges_by_source.get(key)
             if b and b.get("target_session_id"):
@@ -792,7 +839,7 @@ def enrich_sessions(
                         active_job = bridged_active
                 b_raw = raw_by_key.get(b_key)
                 if b_raw:
-                    b_ts = ar.parse_timestamp(b_raw.get("updated"))
+                    b_ts = poly.display_time(b_raw.get("updated"))
                     if b_ts > updated_ts:
                         updated_ts = b_ts
                         updated_str = b_raw.get("updated") or updated_str
@@ -872,7 +919,9 @@ def enrich_sessions(
                 "kind_badge": sess.get("kind_badge") or "",
                 "is_sidecar": bool(sess.get("is_sidecar")),
                 "is_active": is_active,
-                "derived_from": derived_from,
+                "derived_from": "" if execution else derived_from,
+                **({"execution_root":execution["root"],"execution_status":execution["status"],
+                    "execution_clock":execution["clock"],"execution_label":" ".join((execution["task_label"] or "").split())} if execution else {}),
                 **({"fork_parent": fork_parents[key]} if key in fork_parents else {}),
                 **({"source_fork_job": fork_jobs[key]} if key in fork_jobs else {}),
                 "model": sess.get("model") or "",
@@ -947,7 +996,11 @@ def search_scope(sessions, projects, project_id, engine, query, pinned_only=Fals
     def matches(value):
         text = normal(value)
         return all(w in text for w in words)
-    paths = {p["id"]:" ".join([names.get(p.get("parent_id"),""),p["name"]]) for p in projects}
+    paths = {}
+    for p in projects:
+        aliases = [name for scope,values in p.get("harness_projects",{}).items()
+                   if engine in ("","all",scope) or scope=="all" for name in values]
+        paths[p["id"]] = " ".join([names.get(p.get("parent_id"),""),p["name"],*aliases])
     paths["unassigned"]="未归类"
     matched = [pid for pid,path in paths.items() if words and not pinned_only and
                (allowed is None or pid in allowed) and matches(path)]
@@ -955,11 +1008,12 @@ def search_scope(sessions, projects, project_id, engine, query, pinned_only=Fals
     for s in sessions:
         pid = s["project_id"] if s["project_id"] in paths else "unassigned"
         if allowed is not None and pid not in allowed: continue
-        if (engine not in ("","all",s["engine"]) and not any(m["engine"]==engine for m in s.get("poly",{}).get("members",[]))) or (pinned_only and not s["pinned"]): continue
+        if (engine not in ("","all",s["engine"]) and engine not in s.get("execution_engines",()) and not any(m["engine"]==engine for m in s.get("poly",{}).get("members",[]))) or (pinned_only and not s["pinned"]): continue
         if words:
             values = [s.get(k) or "" for k in ("id","title","original_title","preview",
                       "sub_project","kind_badge","cwd","engine","engine_label")]
             values += [m["engine"]+" "+m["label"] for m in s.get("poly",{}).get("members",[])]
+            values += [e+" "+LABELS.get(e,e) for e in s.get("execution_engines",())]
             if not matches(" ".join(map(str,[paths[pid],*values]))): continue
         results.append(s)
     # Keep recency ordering within each tier. Pinned or live items must survive truncation.
@@ -1006,15 +1060,17 @@ def ui_session(source: dict) -> dict:
     return item
 
 
-def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
+def sidebar_sessions(conn,include_pings):
     hs.reconcile_stale_jobs(conn)
-    compact = getattr(args, "compact", False)
 
     projects = load_projects(conn, include_hidden=False)
     overrides = load_overrides(conn)
     raw_sessions, engine_errors = fetch_all_sessions(
-        limit_per_engine=SESSION_WINDOW, include_pings=bool(getattr(args, "include_pings", False))
+        limit_per_engine=SESSION_WINDOW, include_pings=include_pings
     )
+    # Capture unresolved jobs before reading the native links. If a process
+    # finishes between these reads, either representation can group the row.
+    pending=inflight.snapshot(conn)
     all_sessions = enrich_sessions(conn, raw_sessions, projects, overrides)
     raw_keys = {f"{r['engine']}:{r['id']}" for r in raw_sessions}
     all_sessions = [
@@ -1023,7 +1079,15 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
         or (s["derived_from"] not in raw_keys and not overrides.get(s["derived_from"], {}).get("hidden"))
     ]
 
-    all_sessions = poly.decorate(conn,all_sessions)
+    visible = session_library.visible(conn,all_sessions,overrides)
+    return inflight.sidebar(conn,raw_sessions,visible,overrides,pending), projects, engine_errors
+
+
+def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
+    compact = getattr(args, "compact", False)
+    all_sessions, projects, engine_errors = sidebar_sessions(conn,bool(getattr(args,"include_pings",False)))
+    # Virtual rooms are appended by decorate. Rank them by activity before truncation.
+    all_sessions.sort(key=lambda s:s.get("updated_epoch",0),reverse=True)
     all_tasks = [
         hs.row_to_task(r)
         for r in conn.execute("""SELECT * FROM tasks ORDER BY (status='running') DESC,
@@ -1037,6 +1101,9 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
                        WHERE j.step_index<0 OR EXISTS (SELECT 1 FROM tasks t WHERE t.job_id=j.id)
                        ORDER BY (j.status IN ('queued','running')) DESC,j.created_at DESC,j.rowid DESC LIMIT 100""")
     all_jobs = [dict(r) if compact else hs.row_to_job(r) for r in rows]
+    for j in all_jobs:
+        if j["status"] in ("queued","running","waiting") and poly.coordinating(conn,j["id"]):
+            j["coordinating"]=True
     if not compact:
         by_task = {t["id"]:t for t in all_tasks}
         for j in all_jobs:
@@ -1149,6 +1216,10 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
         "projects": projects,
         "unassigned_stats": direct_stats.get("unassigned", {"sessions": 0, "active": 0, "running": 0, "tasks_open": 0}),
         "sessions": sessions,
+        "library_hidden":sorted(session_library.hidden(conn)),
+        "turns_version":1, "harness_projects_version":1, "mention_routing":1, "pending_inputs":live_input.pending(conn),
+        "native_expanded":[r[0] for r in conn.execute(
+            "SELECT substr(key,5) FROM meta WHERE key GLOB 'nav:@native*' AND value='1'")],
         "matched_projects":matched_projects,
         "session_page":{"matched":len(filtered_sessions),"max":SESSION_MAX,
                         "pinned":sum(1 for s in all_sessions if s["pinned"])},
@@ -1192,6 +1263,7 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
 
     count = args.turns or 12
     turns, model, steps, page = transcript.read_page(sess, count)
+    trace, trace_page = transcript.trace_page(sess)
     bridge_sid = ""
     related_sids = [sess["id"]]
     if engine == "agy" and sess.get("store") == "agy-app":
@@ -1218,6 +1290,7 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
                 s_ts = ar.parse_timestamp(sess.get("updated"))
                 if b_ts >= s_ts - 5 or s_ts <= 0:
                     b_turns, b_model, b_steps, _ = transcript.read_page(target_sess, count)
+                    b_trace, b_trace_page = transcript.trace_page(target_sess)
                     cleaned_b = [
                         ({**t, "text": _strip_bridge_preamble(t.get("text", ""))} if t.get("role") == "user" else t)
                         for t in b_turns
@@ -1227,8 +1300,17 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
                         steps = b_steps
                     if b_model and not model:
                         model = b_model
+                    if b_trace:
+                        trace = trace + b_trace
+                        trace_page = {"more": trace_page.get("more",False) or b_trace_page.get("more",False),
+                                      "limited": trace_page.get("limited",False) or b_trace_page.get("limited",False),
+                                      "total": trace_page.get("total",0)+b_trace_page.get("total",0)}
     # The client can reuse only the text for this exact source, window and
     # content. Permissions, assignments, jobs and cross-task links stay live.
+    # Trace evidence is returned on every detail response and can grow while
+    # the visible turn window stays unchanged.  Keep the transcript revision
+    # compatible with existing clients and let the trace payload itself drive
+    # its expandable panel refresh.
     revision = sha256(json.dumps([engine, sess["id"], bridge_sid, count, turns, steps, page],
                                  ensure_ascii=False, separators=(",",":")).encode("utf-8")).hexdigest()
     unchanged = revision == getattr(args, "known_revision", None)
@@ -1240,13 +1322,14 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
     # Keep exact prompts for in-flight replies, retries and writer conflicts.
     # The reader displays native history. Only a direct job open needs output.
     fields = ("""id,task_id,project_id,engine,session_id,resolved_session_id,cwd,model,reasoning_effort,
-                 status,log_path,error,created_at,started_at,finished_at,extra_dirs_json,step_index,
+                 status,log_path,error,created_at,started_at,finished_at,extra_dirs_json,step_index,native_json,
                  CASE WHEN status IN ('queued','running','failed') THEN prompt ELSE '' END AS prompt,
                  CASE WHEN engine='codex' AND status='failed' THEN output!='' ELSE 0 END AS output""" if compact else "*")
     jobs = [
         hs.row_to_job(r)
         for r in conn.execute(
-            f"SELECT {fields} FROM jobs WHERE engine = ? AND (session_id IN ({placeholders}) OR resolved_session_id IN ({placeholders})) ORDER BY created_at DESC,rowid DESC LIMIT 10",
+            f"SELECT {fields} FROM jobs WHERE engine = ? AND (session_id IN ({placeholders}) OR resolved_session_id IN ({placeholders})) "
+            "AND NOT (status IN ('queued','running','waiting') AND EXISTS(SELECT 1 FROM poly_leads p WHERE p.job=jobs.id AND p.phase!='summary')) ORDER BY created_at DESC,rowid DESC LIMIT 10",
             (engine, *related_sids, *related_sids),
         ).fetchall()
     ]
@@ -1277,6 +1360,8 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
         **({"unchanged": True} if unchanged else {"turns": turns}),
         **session_routes(conn,engine,sess["id"],related_sids),
         "live_activity": live_activity,
+        "trace": trace,
+        "trace_page": trace_page,
         "jobs": jobs,
         "log_tail": log_tail,
     }
@@ -1319,9 +1404,24 @@ def cmd_upsert_project(conn: sqlite3.Connection, payload: dict) -> dict:
         parent_id = ""
 
     cwds = options.folders(payload.get("cwds") or [], check=False)
-    agy_projects = [str(x).strip() for x in (payload.get("agy_projects") or []) if str(x).strip()]
-    has_codex_projects = "codex_projects" in payload
-    codex_projects = [str(x).strip() for x in (payload.get("codex_projects") or []) if str(x).strip()]
+    existing = conn.execute(hs.PROJECT_SELECT+" WHERE p.id=?", (pid,)).fetchone()
+    previous = hs.row_to_project(existing) if existing else {}
+    scopes = ("all","codex","agy","kimi","deepseek")
+    bindings = dict(previous.get("harness_projects",{}))
+    supplied = payload.get("harness_projects",{})
+    if not isinstance(supplied,dict) or set(supplied)-set(scopes):
+        return {"ok":False,"error":"无法识别 Harness 项目名的助手类型"}
+    for scope in scopes:
+        values = supplied.get(scope, payload.get(scope+"_projects", bindings.get(scope,[])))
+        if not isinstance(values,list) or any(not isinstance(x,str) or "\n" in x or "\r" in x or "\0" in x for x in values):
+            return {"ok":False,"error":"Harness 项目名请每行填写一个名称"}
+        bindings[scope] = list(dict.fromkeys(x.strip() for x in values if x.strip()))
+    agy_projects, codex_projects = bindings["agy"],bindings["codex"]
+    # Preserve pre-existing implicit Codex matches only for retained legacy
+    # names. An explicitly removed Codex binding must stay removed.
+    legacy = [n for n in previous.get("legacy_codex_aliases",[])
+              if n in agy_projects and n not in previous.get("codex_projects",[])]
+    extra = {key:bindings[key] for key in ("all","kimi","deepseek") if bindings[key]}
     keywords = [str(x).strip() for x in (payload.get("keywords") or []) if str(x).strip()]
     handoff_path = (payload.get("handoff_path") or "").strip()
     if not handoff_path and cwds:
@@ -1333,16 +1433,10 @@ def cmd_upsert_project(conn: sqlite3.Connection, payload: dict) -> dict:
     match_feishu = 1 if payload.get("match_feishu") else 0
     ts = hs.now_iso()
 
-    existing = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
     existing_color = existing["color"] if existing and existing["color"] else "#3b82f6"
     color = (payload.get("color") or "").strip() or existing_color
     if existing:
-        existing_codex_json = (
-            existing["codex_projects_json"]
-            if "codex_projects_json" in existing.keys()
-            else "[]"
-        )
-        codex_json = json.dumps(codex_projects, ensure_ascii=False) if has_codex_projects else existing_codex_json
+        codex_json = json.dumps(codex_projects, ensure_ascii=False)
         conn.execute(
             """
             UPDATE projects
@@ -1396,8 +1490,15 @@ def cmd_upsert_project(conn: sqlite3.Connection, payload: dict) -> dict:
                 ts,
             ),
         )
+    if bindings != previous.get("harness_projects"):
+        if agy_projects or extra:
+            extra["legacy_codex"] = legacy
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                         ("harness-projects:"+pid,json.dumps(extra,ensure_ascii=False)))
+        elif existing:
+            conn.execute("DELETE FROM meta WHERE key=?",("harness-projects:"+pid,))
     conn.commit()
-    row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+    row = conn.execute(hs.PROJECT_SELECT+" WHERE p.id=?", (pid,)).fetchone()
     return {"ok": True, "project": hs.row_to_project(row)}
 
 
@@ -1413,6 +1514,7 @@ def cmd_delete_project(conn: sqlite3.Connection, project_id: str) -> dict:
         conn.execute("UPDATE projects SET hidden = 1, updated_at = ? WHERE id = ?", (hs.now_iso(), project_id))
     else:
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        conn.execute("DELETE FROM meta WHERE key=?",("harness-projects:"+project_id,))
     conn.commit()
     return {"ok": True, "deleted_project_id": project_id}
 
@@ -1463,11 +1565,32 @@ def spawn_job(
     extra_dirs: list[str] | None = None,
     fork_from_job: str = "",
     return_job_id: str = "",
+    continuation_mode: str = "auto",
+    idempotency_key: str = "",
     poly_spec=None,
 ) -> dict:
     eng = normalize(engine)
     if eng in ("auto", "all"):
         eng = "agy"
+
+    continuation_mode = (continuation_mode or "auto").strip().lower()
+    if continuation_mode not in ("auto", "reuse", "new", "fork"):
+        raise ValueError("无效的会话模式，请选择继续、新建或 Fork")
+
+    # Callers that may retry after a lost acknowledgement can supply a stable
+    # key. Reusing it returns the original durable job instead of creating a
+    # second native turn. Legacy callers without a key remain unchanged.
+    idem = (idempotency_key or (poly_spec or {}).get("token") or "").strip()
+    if len(idem) > 240:
+        raise ValueError("派发标识过长")
+    if idem:
+        prior = conn.execute("SELECT * FROM jobs WHERE idempotency_key=?", (idem,)).fetchone()
+        if prior:
+            same = (prior["engine"] == eng and prior["prompt"] == prompt and
+                    prior["session_id"] == session_id and prior["task_id"] == task_id)
+            if not same:
+                raise ValueError("同一派发标识对应的请求内容已变化，请生成新的派发标识")
+            return {"ok": True, "deduplicated": True, "job": hs.row_to_job(prior)}
 
     options.validate(eng, data_dir, model, reasoning_effort)
     paths = options.folders([cwd, *(extra_dirs or [])])
@@ -1483,44 +1606,15 @@ def spawn_job(
     resolved_cwd, *additional = paths
 
     hs.reconcile_stale_jobs(conn)
-    if session_id:
-        busy_direct = conn.execute(
-            """SELECT id FROM jobs
-                WHERE engine = ? AND status IN ('queued', 'running')
-                  AND (session_id = ? OR resolved_session_id = ?)
-                LIMIT 1""",
-            (eng, session_id, session_id),
-        ).fetchone()
-        if busy_direct:
-            label = LABELS.get(eng, eng)
-            return {"ok": False, "error": f"{label} 会话 {session_id[:8]} 正在执行任务，请等待完成后再继续。"}
-        if eng == "agy":
-            b = conn.execute(
-                "SELECT source_updated, target_engine, target_session_id FROM session_bridges WHERE source_key = ?",
-                (f"agy:{session_id}",),
-            ).fetchone()
-            if b and b["target_session_id"]:
-                should_check_bridge = True
-                try:
-                    matches = ar.find_session_by_ref(session_id, "agy")
-                    target = next((m for m in matches if m["id"] == session_id), matches[0] if matches else None)
-                    if target and target.get("store") == "agy-cli":
-                        should_check_bridge = False
-                except Exception:
-                    pass
-                if should_check_bridge:
-                    busy_bridge = conn.execute(
-                        """SELECT id FROM jobs
-                            WHERE engine = ? AND status IN ('queued', 'running')
-                              AND (session_id = ? OR resolved_session_id = ?)
-                            LIMIT 1""",
-                        (b["target_engine"], b["target_session_id"], b["target_session_id"]),
-                    ).fetchone()
-                    if busy_bridge:
-                        return {
-                            "ok": False,
-                            "error": f"当前会话关联的后台接力会话（{b['target_session_id'][:8]}）正在执行任务，请等待其完成或直接查看该后台会话。",
-                        }
+    # Coordination uses an independent planner. The original native thread
+    # is only acquired by the worker when its summary is ready to run.
+    needs_thread = session_id and not (poly_spec and poly_spec.get("mention"))
+    busy = needs_thread and poly.session_busy(conn,eng,session_id)
+    if busy:
+        if eng=="agy" and session_id not in (busy["session_id"],busy["resolved_session_id"]):
+            return {"ok":False,"busy":True,"error":"当前会话关联的后台接力会话正在执行任务，请等待完成后再继续。"}
+        label = LABELS.get(eng, eng)
+        return {"ok":False, "busy":True, "error":f"{label} 会话 {session_id[:8]} 正在执行任务，请等待完成后再继续。"}
 
     job_id = f"job-{datetime.now(hs.LOCAL_TZ).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     paths = hs.get_paths(data_dir)
@@ -1529,6 +1623,7 @@ def spawn_job(
 
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
+    if session_id:hs.assert_visible(conn,eng+":"+session_id)
     if return_job_id:
         prompt = collaboration.attach(conn,return_job_id,eng+":"+session_id,project_id,prompt)
     if fork_from_job:
@@ -1537,10 +1632,9 @@ def spawn_job(
         if eng!="codex" or session_id or task_id or not source or not fork_option(conn,hs.row_to_job(source)):
             conn.rollback()
             raise ValueError("原会话已更新或已创建分支，请刷新后查看最新进度")
-    if session_id and conn.execute("""SELECT id FROM jobs WHERE status IN ('running','queued') AND engine=?
-        AND (session_id=? OR resolved_session_id=?)""", (eng,session_id,session_id)).fetchone():
+    if needs_thread and poly.session_busy(conn,eng,session_id):
         conn.rollback()
-        raise ValueError("目标会话正在执行任务")
+        return {"ok":False, "busy":True, "error":"目标会话正在执行任务"}
     if task_id:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
@@ -1557,8 +1651,9 @@ def spawn_job(
         """
         INSERT INTO jobs (
             id, task_id, project_id, engine, session_id, resolved_session_id,
-            cwd, prompt, model, reasoning_effort, status, log_path, created_at, extra_dirs_json, fork_from_job
-        ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+            cwd, prompt, model, reasoning_effort, status, log_path, created_at, extra_dirs_json, fork_from_job,
+            continuation_mode, idempotency_key, dispatch_state, delivery_attempt
+        ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 'queued', 1)
         """,
         (
             job_id,
@@ -1574,6 +1669,8 @@ def spawn_job(
             ts,
             json.dumps(additional, ensure_ascii=False),
             fork_from_job,
+            continuation_mode,
+            idem,
         ),
     )
     if return_job_id:
@@ -1587,6 +1684,7 @@ def spawn_job(
     if poly_spec and poly_spec.get("new_room"):poly_spec["source"]["cwd"]=resolved_cwd
     poly.record(conn,job_id,poly_spec)
     if poly_spec and poly_spec.get("mention"):mentions.bind(conn,job_id,poly_spec)
+    turns.bind(conn,idem,job_id)
     conn.commit()
 
     return launch(conn, data_dir, job_id, resolved_cwd)
@@ -1607,7 +1705,7 @@ def launch(conn, data_dir, job_id, cwd):
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
         with conn:
-            conn.execute("UPDATE jobs SET worker_pid=? WHERE id=? AND status='queued'", (proc.pid, job_id))
+            conn.execute("UPDATE jobs SET worker_pid=?,dispatch_state='started' WHERE id=? AND status='queued'", (proc.pid, job_id))
     except OSError as exc:
         from worker import finalize_job
         finalize_job(conn, job_id, job["task_id"], "failed", "", "", str(exc), data_dir)
@@ -1629,11 +1727,27 @@ def read_log_tail(path, count):
 
 
 def cmd_dispatch(conn: sqlite3.Connection, data_dir: str, payload: dict) -> dict:
-    prompt = (payload.get("prompt") or "").strip()
-    if not prompt:
+    # Private sidebar transport. Old hosts reject this envelope as an empty send.
+    if payload.get("engine")=="poly" and payload.get("prompt")=="":
+        import dialogue
+        request=json.loads(payload["session_id"])
+        if request.get("action")=="turns":
+            return turns.handle(sys.modules[__name__],conn,data_dir,request)
+        if request.get("action")=="answer_native":return live_input.answer(conn,request)
+        return dialogue.handle(sys.modules[__name__],conn,data_dir,request)
+    # Keep the retained sidebar's 1.6.x dispatch schema. An empty prompt cannot
+    # start a job on this or a legacy host. Approval belongs to one waiting job.
+    if (payload.get("prompt") == "" and payload.get("engine") == "codex"
+            and payload.get("return_job_id") and payload.get("workspace_approval")):
+        return codex_native.approve(conn, {"job_id":payload["return_job_id"],
+                                           "token":payload["workspace_approval"]})
+    prompt = payload.get("prompt") or ""
+    if not isinstance(prompt,str) or not prompt.strip():
         return {"ok": False, "error": "任务指令不能为空"}
     if payload.get("task_id") and payload.get("return_job_id"):
         raise ValueError("请从当前会话发送新指令")
+    if not any(payload.get(k) for k in ("session_id","task_id","return_job_id")):
+        return poly.create(sys.modules[__name__],conn,data_dir,payload)
     return spawn_job(
         conn,
         data_dir,
@@ -1647,6 +1761,7 @@ def cmd_dispatch(conn: sqlite3.Connection, data_dir: str, payload: dict) -> dict
         task_id=(payload.get("task_id") or "").strip(),
         return_job_id=payload.get("return_job_id",""),
         extra_dirs=payload.get("extra_dirs"),
+        continuation_mode=payload.get("continuation_mode") or "auto",
     )
 
 
@@ -1715,12 +1830,25 @@ def cmd_cancel_job(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
         if row["status"] not in ("queued", "running", "waiting"):
             return {"ok": True, "job": hs.row_to_job(row), "message": "该步骤已结束，请检查最新进度"}
         ts = hs.now_iso()
+        if row["native_json"]:
+            delivery=json.loads(row["native_json"])
+            if delivery["phase"]=="active":
+                return {"ok":True,"message":"已由原会话接收，请在 Codex 中停止。"}
+            if delivery["phase"] in ("submitting","pending","withdraw"):
+                delivery["phase"]="withdraw"
+                conn.execute("UPDATE jobs SET native_json=? WHERE id=?", (json.dumps(delivery),args.job_id))
+                return {"ok":True,"message":"正在撤回，若 Codex 已接收，请在原会话停止。"}
         conn.execute("UPDATE jobs SET status='cancelled',error='用户手动停止',finished_at=? WHERE id=?",
                      (ts, args.job_id))
         if row["task_id"]:
             conn.execute("""UPDATE tasks SET status='todo',result_summary='已停止', updated_at=?
                             WHERE id=? AND status IN ('running','waiting') AND job_id=?""", (ts, row["task_id"], args.job_id))
+        if conn.execute("SELECT 1 FROM poly_requests WHERE lead=? AND state='executing'",(args.job_id,)).fetchone():
+            conn.rollback()
+            raise ValueError("正在核对操作结果，请稍候")
+        conn.execute("UPDATE poly_requests SET state='cancelled',result='本轮已停止' WHERE lead=? AND state='open'",(args.job_id,))
         mentions.cancel_children(conn,args.job_id,ts)
+        turns.stopped(conn,args.job_id)
         # Publication of child pid and cancellation share this write lock.
         if row["pid"]:
             hs.terminate_process_group(row["pid"])
@@ -2087,7 +2215,7 @@ def build_parser() -> argparse.ArgumentParser:
     hf = sub.add_parser("handoff-task")
     hf.add_argument("--payload", required=True)
 
-    for name in ("mention-send","mention-settings","studio","poly-send","poly-detail","fork-codex","rework","reroute-step","workflow","workflow-template","task-detail","task-records","handoff-context","session-preference","retry-fresh"):
+    for name in ("mention-retry","mention-send","mention-settings","studio","poly-send","poly-detail","fork-codex","rework","reroute-step","workflow","workflow-template","task-detail","task-records","handoff-context","session-preference","session-library","retry-fresh"):
         sub.add_parser(name).add_argument("--payload", required=True)
     return p
 
@@ -2102,7 +2230,9 @@ def main() -> None:
             args.payload=sys.stdin.read(512001)
             if len(args.payload)>512000:
                 raise ValueError("请求过长，请精简内容")
-        if args.cmd in ("mention-settings","mention-send"):
+        if args.cmd=="mention-retry":
+            res=mentions.retry(sys.modules[__name__],conn,args.data_dir,json.loads(args.payload))
+        elif args.cmd in ("mention-settings","mention-send"):
             payload=json.loads(args.payload)
             if args.cmd=="mention-send":payload["action"]="run"
             elif payload.get("action") not in ("get","save"):raise ValueError("无效的设置操作")
@@ -2142,6 +2272,8 @@ def main() -> None:
                 raise ValueError("请确认要接手的助手")
             res = workflow.start(conn,args.data_dir,payload["task_id"],launch,fresh=True,
                                  target=target, expected_job_id=payload.get("expected_job_id"))
+        elif args.cmd == "session-library":
+            res = session_library.change(sys.modules[__name__],conn,args.data_dir,json.loads(args.payload))
         elif args.cmd == "session-preference":
             res = preference(conn,json.loads(args.payload))
         elif args.cmd == "list-models":

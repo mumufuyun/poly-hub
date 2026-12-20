@@ -1,15 +1,17 @@
+import {TurnControls,type Intent} from "./turns";
+import {showDecisions,replyArgs,sharedView,savedResponses,restoreResponses} from "./dialogue";
+import {SessionLibrary} from "./library";
 import {listen,cleanup} from "./lifetime";
 import {attachReferences} from "./open-reference";
-import {Mentions,mentions,requestId} from "./mentions";
+import {Mentions,mentions,requestId,retryDialog} from "./mentions";
 import { Studio } from "./studio";
 import {forkLink,indexSessions} from "./forks";
 import {nativeRow,owner,targetPicker,type Room,type RoomResponse} from "./poly";
 import { savedChoices, restoreChoices, choiceChanged, configure, directories, keepTarget, retryCatalogs, selection, setDirectories, type Catalog, type Choice } from "./controls";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
 import { byId, engineIcon, html, icon, paint } from "./markup";
 import {
-  ROOT, PERSONAL, PRODUCT, UNASSIGNED, elapsed, engineIds, engines, isActive, promptText, targetProject,
+  ROOT, PERSONAL, PRODUCT, UNASSIGNED, foldKey, projectFolds, revealBucket, sessionBuckets, sessionKinds, recentSession, elapsed, engineIds, engines, isActive, promptText, targetProject,
   type Dashboard, type Detail, type Engine, type Job, type JobStatus, type JobSummary, type Project, type Session, type TreeState,
 } from "./model";
 import {
@@ -21,16 +23,18 @@ import { FlowEditor, targetOptions, traceView } from "./workflows";
 import { focusItem, navigate } from "./navigation-keys";
 import { ReadingPane, newJobPage, resolveDetail, type WireDetail } from "./reading";
 import {SessionTree} from "./session-tree";
+import {installChoiceMenu} from "./choice-menu";
 import { SessionMenu } from "./session-menu";
 import { SessionProgress, matchesRoute, progressLinks } from "./session-progress";
 import { TaskHistory, type RecordPage } from "./records";
 import { type Task, type Trace } from "./model";
 import {watchOverflow} from "./overflow";
-import { aliasForm, rerouteForm, reuseForm, documents, projectForm, scanView, type FlowPreview, type Source } from "./panels";
+import { aliasForm, rerouteForm, reuseForm, documents, projectForm, setupBindings, projectBindingsPayload, scanView, type FlowPreview, type Source } from "./panels";
 
 import {sidebarUpdates,start,type Build} from "./sidebar-update";
 
 type Conversation = {
+  intent?:Intent;
   key: string;
   engine: Engine;
   session?: Session;
@@ -41,26 +45,60 @@ type Conversation = {
   followHandoff?: boolean;
   followResult?: boolean;
   parent?:Session;
+  // A worker is a navigation child, never an owner or shared-context member.
+  executionRoot?:Session;
   dest?:string;
   poly?:Room;
   continuation?: JobSummary;
+  // Open a session at its latest visible question once. A saved viewport
+  // marker still wins when the user returns to a manually scrolled session.
+  focusLatest?: boolean;
 };
-type Draft={text:string;engine:Engine;dest?:string;share?:boolean;range?:[number,number];scroll?:number};
+type Cursor={range?:[number,number];direction?:"forward"|"backward"|"none";scroll?:number;left?:number};
+type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];engine:Engine;dest?:string;share?:boolean};
+type NativeSnapshot={
+  fresh:Draft;search:Cursor & {text:string};filtersOpen:boolean;focus?:"reply"|"new"|"search"|"stream";
+  viewport:ReturnType<ReadingPane["view"]["snapshot"]>;
+  progress:ReturnType<SessionProgress["snapshot"]>;pendingForks:Set<string>;
+  responses:ReturnType<typeof savedResponses>;
+};
 type Snapshot = {
   state:TreeState;sessionLimit:number;auto:boolean;collapsed:boolean;treeTop:number;
   newEngine:Engine;limitExpanded?:Set<string>;activeBeforeSearch:boolean;
   lastLaunch:string;drafts:Map<string,Draft>;conversation?:Conversation;
-  data:Dashboard;choices:Map<string,Choice>;
+  data:Dashboard;choices:Map<string,Choice>;native?:NativeSnapshot;
 };
-const version="1.6.3";
+const version="2.5.1";
 start(version,()=>new App({ name:"Poly Hub",version },{}),mount);
 
 function mount(app:App,restore?:Snapshot){
 const state: TreeState = {
-  activeProjectOrSpaceId: ROOT, engineFilter: "all", query: "", includePings: false, activeOnly: true, pinnedOnly: false,
-  polyOpen:new Set(), expanded: new Set([ROOT, PRODUCT]), expandedSessions: new Set(), history: new Set(),
+  activeProjectOrSpaceId: ROOT, engineFilter: "all", kindFilter: "all", query: "", includePings: false, activeOnly: true, pinnedOnly: false,
+  polyOpen:new Set(), closedForks:new Set(), expanded: new Set([ROOT, PRODUCT]), expandedSessions: new Set(), history: new Set(),
 };
 const sessionPageSize = 250;
+let loadedProjectFolds=false;
+let saveFold=Promise.resolve();
+function changeFold(id:string,select=false){
+  toggle(state.expanded,id);
+  if(select)setScope(id);
+  else drawTree();
+  if(beforeSearch)return;
+  const pref={action:"native-fold",group:foldKey(id),open:state.expanded.has(id)};
+  // Persist only deliberate clicks, never the temporary expansion of search hits.
+  saveFold=saveFold.then(async()=>{
+    await tool("app_dispatch",{engine:"poly",prompt:"",session_id:JSON.stringify(pref)});
+  }).catch(()=>notify("分组展开状态未保存"));
+}
+function revealRow(row:Session){
+  if(!data)return;
+  const entry=[...sessionBuckets(data,state.kindFilter)].find(([,items])=>items.some(s=>s.key===row.key));
+  if(!entry)return;
+  const [id,items]=entry;
+  revealBucket(state.expanded,data.projects,id);
+  if(!recentSession(row))state.history.add(id);
+  if(items.findIndex(s=>s.key===row.key)>=5)state.expandedSessions.add(id);
+}
 let sessionLimit = sessionPageSize;
 let data: Dashboard | undefined;
 let connected = false;
@@ -89,6 +127,7 @@ let revealScope = true;
 const narrow = matchMedia("(max-width: 819.98px)");
 
 paint("app", shell);
+installChoiceMenu();
 watchOverflow(byId("app"));
 const search = byId<HTMLInputElement>("session-search");
 const drawer = byId<HTMLDialogElement>("drawer");
@@ -104,11 +143,21 @@ const newEngine = byId<HTMLSelectElement>("new-engine");
 const replyEngine = byId<HTMLSelectElement>("reply-engine");
 const replySettings = byId<HTMLDetailsElement>("reply-settings");
 const includeContext=byId<HTMLInputElement>("share-context");
-const at=new Mentions(tool,notify,()=>{if(current)drawControls(current)});
+const at=new Mentions(tool,notify,()=>{if(current)drawControls(current)},(field,goal)=>{
+  if(field===draft)return studio.available&&(goal===undefined||studio.show("flow",goal));
+  if(field!==newPrompt||current||flow.active)return false;
+  if(goal!==undefined){
+    if(newPrompt.value!==goal)newPrompt.value=goal;
+    flow.setMode(true);
+    newPrompt.focus({preventScroll:true});
+  }
+  return true;
+});
 at.connect(draft,"ask-once");
 at.connect(newPrompt,"ask-new");
 const assistantButton=replySettings.querySelector("summary")!;
 const assistantMenu=byId("assistant-options");
+const separate=byId<HTMLButtonElement>("run-separately");
 function placeMenus(){
   if(!replySettings.open)return;
   const bar=replySettings.parentElement!.getBoundingClientRect();
@@ -121,7 +170,7 @@ assistantButton.addEventListener("click",event=>{if(replyEngine.disabled)event.p
 assistantMenu.addEventListener("click",event=>{
   const engine=(event.target as Element).closest<HTMLButtonElement>("button")?.dataset.engine;
   if(!engine||replyEngine.disabled)return;
-  if(engine!==replyEngine.value){
+  if(engine!==replyEngine.value||replyTarget.value==="__missing__"){
     replyEngine.value=engine;
     replyEngine.dispatchEvent(new Event("change",{bubbles:true}));
   }
@@ -130,9 +179,10 @@ assistantMenu.addEventListener("click",event=>{
 });
 replySettings.addEventListener("keydown",event=>{
   if(replyEngine.disabled || !["ArrowUp","ArrowDown","Home","End"].includes(event.key))return;
-  if(event.target!==assistantButton&&!assistantMenu.contains(event.target as Node))return;
+  if(event.target!==assistantButton&&event.target!==separate&&!assistantMenu.contains(event.target as Node))return;
   event.preventDefault();
   const options=[...assistantMenu.querySelectorAll("button")];
+  if(!separate.hidden&&!separate.disabled)options.push(separate);
   const index=options.indexOf(event.target as HTMLButtonElement);
   replySettings.open=true;
   const next=event.key==="Home"?0:event.key==="End"?options.length-1:
@@ -140,19 +190,20 @@ replySettings.addEventListener("keydown",event=>{
   options[next]?.focus();
 });
 replySettings.addEventListener("toggle",()=>{
-  if(replySettings.open){at.close();placeMenus()}
+  if(replySettings.open){turns.close();at.close();placeMenus()}
 });
 replySettings.addEventListener("focusout",event=>{
   if(event.relatedTarget && !replySettings.contains(event.relatedTarget as Node))replySettings.open=false;
 });
 listen(window,"resize",placeMenus);
 function roomBusy(r?:Room){
-  return r?.events?.find(e=>["queued","running"].includes(e.status));
+  return r?.events?.find(e=>["queued","running","waiting"].includes(e.status));
 }
 const replyTarget = byId<HTMLSelectElement>("reply-target");
 const folders = byId("new-folders");
 const cwd = folders.querySelector("input")!;
 let folderScope = "";
+const turns=new TurnControls(tool,()=>{if(current)drawControls(current)},notify);
 const progressView=new SessionProgress(()=>{if(current)drawControls(current)});
 let documentScope: string | undefined;
 const flow=new FlowEditor(e=>tool<Catalog>("app_list_models",{engine:e}),drawComposer);
@@ -162,6 +213,7 @@ const records=new TaskHistory(args=>tool<RecordPage>("app_task_records",args));
 function drawComposer(){
   if(!data)return;
   at.sync(newPrompt,!flow.active);
+  newForm.querySelector<HTMLButtonElement>('[data-action="mode"]')!.hidden=!flow.active;
   const hint=flow.active?"输入编排目标…":"输入任务，@ 助手一起完成…";
   if(newPrompt.placeholder!==hint)newPrompt.placeholder=hint;
   const pid=newProject.value;
@@ -219,6 +271,13 @@ const cwdButton = newForm.querySelector<HTMLButtonElement>('[data-action="cwd"]'
 const maintenance = byId("maintenance");
 const maintenanceButton = document.querySelector<HTMLButtonElement>('[data-action="maintenance"]')!;
 const stream = byId("stream");
+function requestAway(){
+  const card=stream.querySelector<HTMLElement>(".decision");
+  const area=stream.getBoundingClientRect(), box=card?.getBoundingClientRect();
+  byId("jump-request").hidden=!box||box.top<area.bottom-60&&box.bottom>area.top+60;
+}
+listen(stream,"scroll",requestAway);
+listen(window,"resize",requestAway);
 const reading=new ReadingPane();
 // Embedded WebKit can defer ResizeObserver while the host is backgrounded.
 // Keep the last reply in sight as the draft gains or loses a line.
@@ -227,7 +286,8 @@ const refreshButton = document.querySelector<HTMLButtonElement>('[data-action="r
 const pollButton = byId("poll");
 const toast = byId("toast");
 let toastTimer: number | undefined;
-const pendingForks=new Set<string>();
+// These jobs were already accepted. Wait for their session IDs by polling only.
+const pendingForks=new Set<string>(restore?.native?.pendingForks);
 function checkFork(job:JobStatus){
   if(!pendingForks.has(job.id) || (!job.resolved_session_id && isActive(job)))return;
   pendingForks.delete(job.id);
@@ -249,7 +309,10 @@ function message(error: unknown) {
 }
 async function tool<T = unknown>(name: string, args: Record<string, unknown> = {}): Promise<T> {
   activeCalls++;
-  const result = await app.callServerTool({name,arguments:args}).finally(()=>{activeCalls--});
+  // A disconnected WebKit bridge can throw before it returns a promise.
+  let result;
+  try { result = await app.callServerTool({name,arguments:args}); }
+  finally { activeCalls--; }
   const body = result?.structuredContent as Record<string, unknown> | undefined;
   if (result?.isError || !body || body.ok === false) {
     const text = result?.content?.find(c => c.type === "text")?.text;
@@ -301,7 +364,7 @@ function setupChoices(select: HTMLSelectElement) {
   const original = form===continuation&&current ? originalChoice(current,engine) : undefined;
   const key = form === continuation ? current!.key : "new";
   if (form === continuation) replyIdentity = JSON.stringify([key, engine, original?.model, original?.reasoning_effort]);
-  void configure(form, engine, key, () => tool<Catalog>("app_list_models", { engine }), original);
+  void configure(form, engine, key, () => tool<Catalog>("app_list_models", { engine }), original ? {} : undefined);
 }
 
 function projectFolders() {
@@ -383,7 +446,9 @@ function updateMenuAccess(){
   const selected=byId("tree").querySelector<HTMLButtonElement>('.session[aria-current="true"]');
   const onRail=!byId("sidebar").hidden && !!selected && selected.dataset.id===current?.key;
   const more=byId("more-session");
-  more.hidden=!current || !!current.parent || replyEngine.value!==current.engine || onRail;
+  more.hidden=!current || (current.parent
+    ? !current.detail||!!current.executionRoot||!!current.session?.is_sidecar||current.session?.session_kind==="feishu"
+    : replyEngine.value!==current.engine||onRail);
   if(current)more.title=titleFor(current)+" · 会话操作";
   sessionMenu.refresh();
 }
@@ -425,14 +490,28 @@ function drawTree() {
   pin.hidden = !state.pinnedOnly && !data?.session_page?.pinned;
   pin.setAttribute("aria-pressed", String(state.pinnedOnly));
   pin.title = state.pinnedOnly ? "取消只看置顶" : "只看置顶";
+  for(const button of byId("session-kinds").querySelectorAll<HTMLButtonElement>("button")){
+    const selected=button.dataset.id===state.kindFilter;
+    button.setAttribute("aria-pressed",String(selected));
+    button.tabIndex=selected?0:-1;
+  }
   const session=current?.session;
-  if (data) sessionTree.render(data, state, current?.parent?current.key:session?.derived_from && !data.sessions.some(s=>s.key===session.key)
-    ? session.derived_from : session?.key);
+  if(data){
+    const key=current?.executionRoot?.key||current?.parent?.key||
+      (session?.derived_from&&!data.sessions.some(s=>s.key===session.key)?session.derived_from:session?.key);
+    const row=session?.fork_parent;
+    sessionTree.render(data,state,row&&state.closedForks?.has(row)&&!state.query?row:key);
+    const child=(current?.parent||current?.executionRoot)&&session?.key;
+    for(const button of byId("tree").querySelectorAll<HTMLButtonElement>(".poly-children button[data-root]")){
+      const selected=String(button.dataset.id===child);
+      if(button.getAttribute("aria-current")!==selected)button.setAttribute("aria-current",selected);
+    }
+  }
   updateMenuAccess();
   const eng=state.engineFilter;
   const filter=byId("session-filters");
-  filter.classList.toggle("filtered",eng!=="all" || state.pinnedOnly || !state.activeOnly);
-  filter.title = ["筛选会话",eng==="all"?"":engines[eng],state.pinnedOnly?"只看置顶":state.activeOnly?"仅活跃":""].filter(Boolean).join(" · ");
+  filter.classList.toggle("filtered",state.kindFilter!=="all" || eng!=="all" || state.pinnedOnly || !state.activeOnly);
+  filter.title = ["筛选会话",state.kindFilter==="all"?"":sessionKinds[state.kindFilter],eng==="all"?"":engines[eng],state.pinnedOnly?"只看置顶":state.activeOnly?"仅活跃":""].filter(Boolean).join(" · ");
 }
 
 function drawDrawer() {
@@ -481,10 +560,10 @@ function syncComposerScope() {
   drawComposer();
 }
 
-function setScope(id: string) {
+function setScope(id: string, revealParent=true) {
   const changed = state.activeProjectOrSpaceId !== id;
   state.activeProjectOrSpaceId = id;
-  if (changed) {
+  if (changed && revealParent) {
     const parent = data?.projects.find(p => p.id === id)?.parent_id;
     if (parent) state.expanded.add(parent);
   }
@@ -503,7 +582,7 @@ function drawPoll() {
 function schedulePoll() {
   window.clearTimeout(pollTimer);
   if (!auto || !connected || serviceOffline || document.hidden) return;
-  const busy = data?.counts.active_jobs || data?.counts.running_sessions || (current && activeJob(current));
+  const busy = turns.active || data?.counts.active_jobs || data?.counts.running_sessions || (current && activeJob(current));
   pollTimer = window.setTimeout(() => refresh(true), busy ? 3000 : 10000);
 }
 
@@ -514,9 +593,69 @@ function showNotice() {
   paint("notice", html`${fetchError ? html`<span class="clip" title="${fetchError}">${fetchError}</span><button data-action="refresh">重试</button>` : warning}`);
 }
 
+type NativeInput={id:string;engine:Engine;project:string;cwd:string;session:string;step:number;token:string;
+  kind:"ask"|"confirm";scope?:"once"|"turn"|"session"|"policy";question:string;detail:string;options:string[]};
+let pendingNative:NativeInput[]=[];
+function nativeInputs(snapshot: {pending_inputs?:NativeInput[]}){
+  const area=byId("pending-native");
+  const box=byId<HTMLDialogElement>("native-decision");
+  const entries=snapshot.pending_inputs||[];
+  if(box.open&&!entries.some(x=>x.token===box.dataset.token))box.close();
+  if(entries.length===pendingNative.length&&entries.every((x,i)=>x.token===pendingNative[i].token))return;
+  pendingNative=entries;
+  area.hidden=!entries.length;
+  paint("pending-native",html`${entries.map(x=>html`<button type="button" data-action="native-review" data-id="${x.id}">
+    ${engineIcon(x.engine)}<span class="clip">${engines[x.engine]} · ${x.question}</span>${icon("right",14)}</button>`)}`);
+}
+function reviewNative(id:string){
+  const x=pendingNative.find(x=>x.id===id);
+  if(!x)throw Error("请求已变化，请刷新");
+  const box=byId<HTMLDialogElement>("native-decision");
+  const ask=x.kind==="ask";
+  const approve={once:"确认这一次",turn:"允许本轮",session:"允许本次会话",policy:"同意修改规则"}[x.scope||"once"];
+  box.dataset.token=x.token;
+  paint("native-decision",html`<form>
+    <header><strong>${engines[x.engine]}</strong> ${x.step?"第 "+x.step+" 步":""}<button type="button" aria-label="稍后处理" data-later>×</button></header>
+    <h2 id="native-question">${x.question}</h2>
+    <p>${x.cwd} ${x.session?" · "+x.session:""}</p>
+    ${x.detail.trim()&&html`<pre>${x.detail}</pre>`}
+    ${ask&&html`${x.options.map((v,i)=>html`<button type="button" data-choice="${i}">${v}</button>`)}
+    <textarea aria-label="补充回答" placeholder="输入回答" rows="3"></textarea>`}
+    <div role="alert"></div>
+    <footer><button type="button" data-no>拒绝</button><button type="button" class="primary" data-yes>${ask?"提交回答":approve}</button></footer>
+  </form>`,true);
+  const text=box.querySelector("textarea");
+  box.querySelector<HTMLButtonElement>("[data-later]")!.onclick=()=>box.close();
+  box.querySelectorAll<HTMLButtonElement>("[data-choice]").forEach(b=>b.onclick=()=>{if(text)text.value=x.options[Number(b.dataset.choice)]});
+  const buttons=box.querySelectorAll("button");
+  const alert=box.querySelector<HTMLElement>("[role=alert]")!;
+  async function sendAnswer(choice:"yes"|"no"){
+    if(!x||!box.open||box.dataset.token!==x.token)return;
+    if(ask&&choice==="yes"&&!text?.value.trim()){alert.textContent="请先回答问题";return}
+    buttons.forEach(b=>b.disabled=true);
+    try{
+      await tool("app_dispatch",{engine:"poly",prompt:"",session_id:JSON.stringify({action:"answer_native",
+        job:x.id,token:x.token,choice,text:choice==="yes"?text?.value.trim()||"":""})});
+      if(box.dataset.token===x.token)box.close();
+      nativeInputs({pending_inputs:pendingNative.filter(item=>item.token!==x.token)});
+    }catch(e){alert.textContent=e instanceof Error?e.message:String(e)}
+    finally{buttons.forEach(b=>b.disabled=false);await refresh(true)}
+  }
+  box.querySelector<HTMLButtonElement>("[data-yes]")!.onclick=()=>void sendAnswer("yes");
+  box.querySelector<HTMLButtonElement>("[data-no]")!.onclick=()=>void sendAnswer("no");
+  box.showModal();
+}
 function drawDashboard(d: Dashboard) {
+  nativeInputs(d as Dashboard & {pending_inputs?:NativeInput[]});
   data = d;
   indexSessions(d.sessions);
+  if(!loadedProjectFolds){
+    loadedProjectFolds=true;
+    for(const key of projectFolds(d.native_expanded||[]))if(key===UNASSIGNED||d.projects.some(p=>p.id===key)){
+      state.expanded.add(key);
+      beforeSearch?.add(key);
+    }
+  }
   if(pendingForks.size)d.jobs.forEach(checkFork);
   const fetched = new Date(d.fetched_at);
   const time = Number.isFinite(fetched.getTime()) ? fetched.toLocaleTimeString("zh-CN", { hour12: false }) : d.fetched_at;
@@ -529,12 +668,8 @@ function drawDashboard(d: Dashboard) {
   }
   if (revealMatches) {
     state.expanded = new Set(beforeSearch);
-    const hits = new Set([...d.sessions.map(s => s.project_id), ...(d.matched_projects || [])]);
-    for (const id of hits) {
-      const p = d.projects.find(item => item.id === id);
-      state.expanded.add(p?.id ?? UNASSIGNED);
-      if (p?.parent_id) state.expanded.add(p.parent_id);
-    }
+    const hits = new Set([...sessionBuckets(d,state.kindFilter).keys(), ...(state.kindFilter==="all"?d.matched_projects||[]:[])]);
+    for(const id of hits)revealBucket(state.expanded,d.projects,id);
     revealMatches = false;
   }
   if (scope !== "all" && scope !== UNASSIGNED && !d.projects.some(p => p.id === scope)) {
@@ -545,13 +680,22 @@ function drawDashboard(d: Dashboard) {
     }
     state.activeProjectOrSpaceId=!current && d.projects.some(p=>p.id===ROOT)?ROOT:UNASSIGNED;
   }
+  const hidden=(d as Dashboard&{library_hidden?:string[]}).library_hidden;
+  if(current?.session && !pending.has(replyKey(current)) && hidden?.some(viewing))newTask(undefined,false);
   // Another host can turn the selected thread into a Poly conversation.
   // Keep typed text and the intended recipient while adopting the new timeline.
   const c=current;
   if(c?.session&&!c.job&&!pending.has(replyKey(c))){
     const key=c.session.key;
     const latest=d.sessions.find(s=>s.key===key);
-    if(c.parent){
+    if(c.executionRoot){
+      c.executionRoot=d.sessions.find(s=>s.key===c.executionRoot?.key)||c.executionRoot;
+      if(c.executionRoot.poly?.members.some(m=>m.key===c.session?.key&&!m.viewOnly)){
+        c.parent=c.executionRoot;
+        c.executionRoot=undefined;
+        c.key="native/"+key;
+      }
+    }else if(c.parent){
       const parent=d.sessions.find(s=>s.key===c.parent?.key);
       if(parent?.poly&&(parent.poly.version>=(c.parent.poly?.version||0)))c.parent=parent;
     }else if(latest?.poly){
@@ -570,10 +714,12 @@ function drawDashboard(d: Dashboard) {
       }
     }
   }
+  if(c?.parent||c?.executionRoot){showDecisions((c.parent||c.executionRoot)?.poly,c.session?.key);requestAway()}
   drawTree();
   syncComposerScope();
   drawDrawer();
   for (const node of document.querySelectorAll<HTMLButtonElement>("[data-ready]")) node.disabled = false;
+  loadTurns(current);
   if (current) drawControls(current);
   if (initialTab) {
     if(initialTab==="records")records.reset(initialScope||"all");
@@ -629,12 +775,14 @@ async function refresh(withDetail = false) {
   }
 }
 
-function filterTree(engine: TreeState["engineFilter"], query: string) {
+function filterTree(engine: TreeState["engineFilter"], query: string, reload=true) {
   window.clearTimeout(searchTimer);
-  sessionLimit = sessionPageSize;
+  // The host filters keywords and assistants before paging. Kind is a view
+  // filter, so fetch the full searchable window for that case only.
+  sessionLimit = state.kindFilter==="all"?sessionPageSize:data?.session_page?.max||1200;
   state.engineFilter = engine;
   state.query = query;
-  if (query || engine !== "all" || state.pinnedOnly) {
+  if (query || engine !== "all" || state.pinnedOnly || state.kindFilter!=="all") {
     if(!beforeSearch){
       activeBeforeSearch=state.activeOnly;
       state.activeOnly=false;
@@ -650,7 +798,14 @@ function filterTree(engine: TreeState["engineFilter"], query: string) {
   }
   paint("engines", filters(engine, data));
   byId("tree").scrollTop = 0;
-  void refresh();
+  if(reload)void refresh();
+}
+
+function clearFilters(reload=true){
+  state.kindFilter="all";
+  state.pinnedOnly=false;
+  search.value="";
+  filterTree("all","",reload);
 }
 
 // The textarea is shared by all conversations. Reserve the destination,
@@ -659,7 +814,7 @@ function replyKey(c:Conversation) {
   return "reply:"+(c.parent?.key||c.poly?.root||c.session?.key||c.key);
 }
 let current: Conversation | undefined;
-attachReferences(app,tool,()=>current?.job?.cwd||current?.session?.cwd||current?.detail?.session.cwd,notify);
+const files=attachReferences(app,tool,()=>current?.job?.cwd||current?.session?.cwd||current?.detail?.session.cwd,notify);
 const studio = new Studio({
   tool,refresh:()=>refresh(true),notice:notify,trace:showTrace,
   async visit(key){
@@ -677,6 +832,18 @@ const studio = new Studio({
     if(from===current)openJob(job);
   }
 });
+function viewing(key:string) {
+  return !!current && [current.session?.key,current.parent?.key,current.executionRoot?.key].includes(key);
+}
+const library=new SessionLibrary({
+  call:args=>tool("app_session_library",args),confirm:confirmAction,notify,
+  async changed(key,hide) {
+    if(hide && viewing(key))newTask(undefined,false);
+    await refresh();
+  }
+});
+// A menu can be opened for a row other than the displayed conversation.
+let management:{view:Conversation;mode:"notes"|"list"}|undefined;
 const sessionMenu = new SessionMenu<Conversation>(button=>{
   const key=button.dataset.id;
   const row=key && data?.sessions.find(s=>s.key===key);
@@ -685,12 +852,24 @@ const sessionMenu = new SessionMenu<Conversation>(button=>{
     row ? {key:row.key,engine:row.engine,session:row} : undefined;
   if(!item)return;
   const session=item.session;
-  byId("assignment").hidden=!sessionId(item);
+  byId("assignment").hidden=!!item.parent||!sessionId(item);
   if(!assign.disabled)updateSelect(assign,conversationScope(item));
-  byId("pin-session").hidden=byId("rename-session").hidden=!session;
+  byId("pin-session").hidden=byId("rename-session").hidden=!!item.parent||!session;
+  const cached=data?.sessions.find(s=>s.key===session?.key);
+  const manageable=!!session&&!item.job&&!item.executionRoot&&!session.execution_root&&!session.is_sidecar&&session.session_kind!=="feishu";
+  for(const name of ["session-memory","session-records"])
+    byId("session-options").querySelector<HTMLButtonElement>('[data-action="'+name+'"]')!.hidden=!manageable;
+  byId("room-attach").hidden=!cached||!!cached.poly||!!item.parent||!!item.executionRoot||!!cached.is_sidecar||cached.session_kind==="feishu"||cached.session_kind==="scheduled"||cached.live_state==="running";
+  byId("archive-session").hidden=byId("trash-session").hidden=!cached||!!item.parent||!!item.executionRoot;
+  for(const [id,op] of [["archive-session","归档"],["trash-session","移入回收站"]]){
+    const button=byId<HTMLButtonElement>(id);
+    const target=cached?.library_scope;
+    button.disabled=cached?.live_state==="running"||!!cached?.active_job;
+    button.title=button.disabled?"会话仍在执行":target==="codex"||target==="kimi"?
+      op+"并同步归档到 "+engines[target]:"仅在 Poly Hub "+op;
+  }
   byId("pin-session").querySelector("span")!.textContent=session?.pinned?"取消置顶":"置顶";
-  byId("session-options").querySelector<HTMLButtonElement>('[data-action="inject"]')!.hidden=!item.detail || !canInject();
-  byId("quick-new").hidden=!byId("sidebar").hidden;
+  byId("quick-new").hidden=!!item.parent||!byId("sidebar").hidden;
   byId("session-options").setAttribute("aria-label",titleFor(item)+" · 会话操作");
   return item;
 });
@@ -700,8 +879,57 @@ const drafts = new Map<string,Draft>(restore?.drafts);
 function titleFor(c: Conversation) {
   return c.session?.title || (c.job && promptText(c.job.prompt).split("\n")[0].slice(0, 72)) || "执行日志";
 }
+function drawCanvasContext(c: Conversation) {
+  const bar = byId("canvas-context");
+  const detail = byId("canvas-context-detail");
+  const project = byId<HTMLSpanElement>("canvas-context-project");
+  const state = byId<HTMLSpanElement>("canvas-context-state");
+  const back = byId<HTMLButtonElement>("canvas-context-back");
+  const linked = c.parent || c.executionRoot;
+  const contextSession = c.session || linked;
+  const projectId = contextSession?.project_id || c.job?.project_id;
+  const projectName = data?.projects.find(p => p.id === projectId)?.name;
+  const status = c.poly?.requests?.length ? "需要你" : roomBusy(c.poly) ? "运行中" :
+    contextSession?.live_state === "attention" ? "需要你" : contextSession?.live_state === "running" ? "运行中" : "可继续";
+  const statusClass = status === "运行中" ? "running" : status === "需要你" ? "attention" : "idle";
+  bar.hidden = false;
+  bar.dataset.kind = c.poly ? "main" : c.executionRoot ? "execution" : linked ? "native-child" : "native";
+  project.hidden = !projectName;
+  project.textContent = projectName || "";
+  project.title = projectName || "";
+  state.className = `canvas-context-state ${statusClass}`;
+  state.innerHTML = `<i class="status ${statusClass}" aria-hidden="true"></i>${status}`;
+  if (c.poly) {
+    paint("canvas-context-kind",html`${icon("layers",16)}<b>主会话</b>`);
+    detail.textContent = "";
+    back.hidden = true;
+  } else if (linked) {
+    const execution=!!c.executionRoot;
+    paint("canvas-context-kind", html`${engineIcon(c.engine,16)}<b>${engines[c.engine]} ${execution?"执行会话":"原生会话"}</b>`);
+    detail.textContent = linked.title||"";
+    back.hidden = false;
+  } else {
+    paint("canvas-context-kind", html`${engineIcon(c.engine,16)}<b>${engines[c.engine]} 原生会话</b>`);
+    detail.textContent = "";
+    back.hidden = true;
+  }
+}
+function loadTurns(c?:Conversation) {
+  if(!c||data?.turns_version!==1){turns.load();return}
+  const root=c.poly?.root||c.parent?.key||c.executionRoot?.key;
+  const sid=sessionId(c);
+  const target=!c.poly&&sid?c.engine+":"+sid:undefined;
+  const job_id=!root&&!target?c.job?.id:undefined;
+  turns.load(root||target||job_id?{root,target,job_id}:undefined);
+}
+function isCoordinator(job:{id:string;coordinating?:boolean}){
+  return job.coordinating||data?.jobs.some(j=>j.id===job.id&&j.coordinating);
+}
+function nativeActive(job:{id:string;status:string;coordinating?:boolean}){
+  return ["queued","running","waiting"].includes(job.status)&&!isCoordinator(job);
+}
 function conversationScope(c: Conversation) {
-  const id = c.session?.project_id || c.job?.project_id;
+  const id = c.executionRoot?.project_id || c.session?.project_id || c.job?.project_id;
   return id && data?.projects.some(p => p.id === id) ? id : UNASSIGNED;
 }
 function sessionId(c: Conversation) {
@@ -713,28 +941,27 @@ function activeJob(c: Conversation) {
     const e=roomBusy(c.poly);
     return e?.job?{id:e.job,status:e.status,engine:e.engine,prompt:e.prompt,created_at:""}:undefined;
   }
-  if (c.job && isActive(c.job)) return c.job;
-  if (c.continuation && isActive(c.continuation)) return c.continuation;
+  if (c.job && nativeActive(c.job)) return c.job;
+  if (c.continuation && nativeActive(c.continuation)) return c.continuation;
   const sid = sessionId(c);
   if (!sid) return;
-  const live=c.detail?.jobs.find(isActive);
+  const live=c.detail?.jobs.find(nativeActive);
   if(live)return live;
   // A fresher session response can close a job while the sidebar snapshot
   // still lists it as running. Do not bring back its Stop button.
   const finished=(id:string)=>c.detail?.jobs.some(j=>j.id===id&&!isActive(j));
-  const listed=data?.jobs.find(j=>j.engine===c.engine && isActive(j) &&
+  const listed=data?.jobs.find(j=>j.engine===c.engine && nativeActive(j) &&
     (j.session_id===sid || j.resolved_session_id===sid) && !finished(j.id));
   if(listed)return listed;
   const active=c.session?.active_job;
-  if(active&&isActive(active)&&!finished(active.id))return active;
+  if(active&&nativeActive(active)&&!finished(active.id))return active;
 }
 
-function canInject() {
-  const ctx = app.getHostContext();
-  // Antigravity exposes updateModelContext in conversation surfaces. Respect explicit global entrypoints too.
-  const entry = ctx?.entrypoint as { type?: string } | string | undefined;
-  return Boolean(app.getHostCapabilities()?.updateModelContext) &&
-    (typeof entry === "string" ? entry : entry?.type) !== "global";
+function nativeRun(c: Conversation,id?:string) {
+  const room=id?c.poly?.events?.find(e=>e.job===id):roomBusy(c.poly);
+  if(room?.job)return {id:room.job,delivery:room.native_delivery,prompt:room.prompt};
+  const run=c.job||c.detail?.jobs.find(nativeActive)||c.continuation;
+  if(run && nativeActive(run))return {id:run.id,delivery:run.native_delivery,prompt:run.prompt};
 }
 
 function drawControls(c: Conversation) {
@@ -744,49 +971,79 @@ function drawControls(c: Conversation) {
   // indicator and the stop control together from the same job snapshot.
   const links=progressLinks(c.detail,c.job);
   const covered=progressView.render(c.session?.key||c.key,links,c.job?.task_id,job);
-  paint("run-status",c.poly||covered?html``:runStatus(c.job||job,c.session));
+  const delivery=nativeRun(c)?.delivery;
+  const caption=delivery&&({confirm:"等你确认",approved:"正在核对设置",submitting:"正在发送",pending:"等待原会话接收",withdraw:"正在撤回",active:"原会话执行中"})[delivery.phase];
+  paint("run-status",caption?html`<span class="job-state" role="status">Codex · ${caption}</span>`:c.poly||covered?html``:runStatus(c.job||job,c.session));
   const timer=byId(covered?"session-route":"run-status").querySelector<HTMLElement>("time:empty");
   if(timer)tickTimer(timer);
-  const stop = byId<HTMLButtonElement>("stop");
+  const stop = byId("native-turn");
   const send = byId<HTMLButtonElement>("send");
-  stop.hidden = !job;
-  stop.dataset.id = job?.id || "";
+  const phase=nativeRun(c)?.delivery?.phase;
+  stop.toggleAttribute("data-turn-active",!!job&&!c.poly);
+  const stopLabel=phase==="active"?"请在 Codex 原会话停止":phase==="pending"||phase==="submitting"?"撤回":phase==="confirm"?"取消发送":"停止";
+  stop.dataset.stopLabel=stopLabel;
+  stop.dataset.stopDisabled=String(phase==="active");
+  stop.dataset.turnJob=c.poly?"":job?.id||"";
+  stop.dataset.turnStop=phase==="withdraw"?"":stop.dataset.turnJob;
+  stop.hidden=!!c.poly;
   const engine = replyEngine.value as Engine;
   const transfer=engine!==c.engine;
   const room=c.poly;
-  const withTeam=!!sid&&!c.parent&&mentions(draft.value).length>0;
-  const enhanced=!!sid && !c.parent && (!!room||transfer||withTeam||(!c.session?.is_sidecar && c.session?.session_kind!=="feishu"));
+  const native=!!(c.parent||c.executionRoot);
+  const withTeam=!!sid&&!native&&mentions(draft.value).length>0;
+  const enhanced=!!sid && !native && (!!room||transfer||withTeam||(!c.session?.is_sidecar && c.session?.session_kind!=="feishu"));
   const busy=roomBusy(room);
+  const modern=data?.turns_version===1;
+  const steer=c.intent?.kind==="steer";
+  // @ has its own per-assistant routing. Never fork the summary thread
+  // because a previous single-assistant draft requested a separate turn.
+  if(withTeam&&room&&c.dest===""){c.dest=undefined;setupChoices(replyEngine)}
+  separate.hidden=!modern||!room||!enhanced||withTeam||!!c.intent;
+  separate.setAttribute("aria-pressed",String(c.dest===""));
+  separate.disabled=pending.has(replyKey(c));
   byId("route-tools").hidden=!enhanced;
-  at.sync(draft,!!sid&&!c.parent);
-  replyEngine.disabled=!!c.parent;
-  assistantButton.tabIndex=c.parent?-1:0;
-  assistantButton.setAttribute("aria-disabled",String(!!c.parent));
-  assistantButton.setAttribute("aria-label",c.parent?engines[engine]:"选择助手和会话，当前为 "+engines[engine]);
+  at.sync(draft,!!sid&&!native&&!steer,room?.members.filter(m=>!m.unavailable&&!room.missing?.includes(m.key)
+    &&(modern||!c.session?.busy_natives?.includes(m.key))&&!/:poly-[a-f0-9]{32}$/.test(m.key))||[],
+    !!c.parent&&!c.executionRoot&&!steer&&!!c.detail&&!c.session?.is_sidecar&&c.session?.session_kind!=="feishu");
+  replyEngine.disabled=native;
+  assistantButton.tabIndex=native?-1:0;
+  assistantButton.setAttribute("aria-disabled",String(native));
+  assistantButton.setAttribute("aria-label",native?engines[engine]:"选择助手，当前为 "+engines[engine]);
   assistantButton.title=engines[engine];
-  if(c.parent)replySettings.open=false;
+  if(native)replySettings.open=false;
   if(!enhanced)replySettings.classList.remove("custom");
-  byId("back-poly").hidden=!c.parent;
+  byId("back-poly").hidden=!native;
   updateMenuAccess();
   continuation.querySelector<HTMLElement>(".options")!.hidden=false;
   const pid=conversationScope(c);
   if(data&&enhanced){
     const root=room?.root||c.engine+":"+sid;
-    targetPicker(data,room,root,pid,engine,c.dest,c.detail?.turns,withTeam);
+    targetPicker(data,room,root,pid,engine,c.dest,c.detail?.turns,withTeam,!!busy);
     const share=!!room||transfer||withTeam||replyTarget.value!==root;
     includeContext.parentElement!.hidden=!share;
+    byId("route-tools").hidden=!share&&byId("reply-target-field").hidden;
     if(!share){byId("shared-preview").hidden=true;replySettings.classList.remove("custom")}
     placeMenus();
   }
   renderReturn(links,c.engine+":"+sid,pid);
-  const placeholder=c.parent?"继续这个原生会话…":sid?"输入下一步指令，@ 助手一起完成…":"输入下一步指令…";
+  const readOnly=modern&&!!c.executionRoot&&!sid;
+  const target=room?replyTarget.value:sid?c.engine+":"+sid:"";
+  const waitingOwner=room&&c.dest===undefined&&!target&&engine===c.engine&&
+    /:poly-[a-f0-9]{32}$/.test(room.owner)&&room.events?.some(e=>
+      e.kind==="say"&&e.engine===engine&&["queued","running","waiting"].includes(e.status));
+  const occupied=!!(room?waitingOwner||target&&c.session?.busy_natives?.includes(target):job);
+  const mode=turns.render({target:withTeam?"":target,intent:c.intent,independent:!!room&&c.dest==="",
+    busy:!withTeam&&occupied});
+  const placeholder=steer?"补充当前任务的要求…":readOnly?"执行记录，返回主会话继续…":native?"继续这个原生会话…":sid?"输入下一步指令，@ 助手一起完成…":"输入下一步指令…";
   if(draft.placeholder!==placeholder)draft.placeholder=placeholder;
   const sending=pending.has(replyKey(c));
   if(sending)continuation.setAttribute("aria-busy","true");
   else continuation.removeAttribute("aria-busy");
-  send.disabled=sending||assign.disabled||!!busy||!!job||!!(room&&!room.events)||(!sid&&transfer);
-  send.title=sending?"正在发送":assign.disabled?"正在更新所属项目":send.disabled?"等待当前会话就绪":"";
-  const label=withTeam?"由 "+engines[engine]+" 编排并汇总":sid?"发送":"执行";
+  const legacyBusy=!modern&&(!!(c.parent||c.executionRoot)?.poly?.pending||!!busy||!!job);
+  send.disabled=sending||assign.disabled||legacyBusy||mode.stale||(!steer&&readOnly)||!!(room&&!room.events)||(!sid&&transfer);
+  send.title=sending?"正在发送":assign.disabled?"正在更新所属项目":mode.stale?"此轮暂不可追加，草稿已保留":
+    readOnly&&!steer?"请在主会话下指令":send.disabled?"等待当前会话就绪":"";
+  const label=mode.label!=="发送"?mode.label:withTeam?"由 "+engines[engine]+" 编排并汇总":sid?"发送":"执行";
   send.setAttribute("aria-label",sending?"正在发送":label);
   if(!send.disabled)send.title=label+" · Enter 发送，Shift + Enter 换行";
   paint("send", html`${icon("up",18)}`);
@@ -805,10 +1062,20 @@ function drawConversation(c: Conversation, first = false, expanding = false) {
   const atEnd = first || (!expanding && reading.view.atEnd);
   const title = titleFor(c);
   byId("conversation").setAttribute("aria-label",title);
+  drawCanvasContext(c);
   drawControls(c);
   syncComposerScope();
+  const parent=c.parent||c.executionRoot;
+  showDecisions(c.poly||parent?.poly,parent?c.session?.key:undefined);
   reading.render(detail,job,c.continuation,first,atEnd,expanding);
-  studio.render(!job?detail:undefined,c.turnCount||16,c.engine);
+  turns.mount();
+  requestAway();
+  studio.render(!job?detail:undefined,c.turnCount||16,c.engine,!!c.executionRoot);
+  if(management?.view===c&&current===c&&detail){
+    const {mode}=management;
+    management=undefined;
+    if(!studio.show(mode))notify("当前会话暂不可用");
+  }
   const source = originalChoice(c,c.engine);
   if (replyEngine.value === c.engine && replyIdentity !== JSON.stringify([c.key, c.engine, source?.model, source?.reasoning_effort])) {
     setupChoices(replyEngine);
@@ -826,24 +1093,41 @@ function drawConversation(c: Conversation, first = false, expanding = false) {
   paint("runs",jobLinks(history));
   if(c.poly){
     roomNotice(c.poly);
-  }else if(last?.writer_conflict && last.can_fork && !last.fork_job_id){
+  }else if(nativeNotice(nativeRun(c))){
+    // This action belongs to the currently displayed job only.
+  }else if(last?.writer_conflict && last.can_fork && !last.fork_job_id &&
+    (job || (detail?.session ?? session)?.live_state==="attention")){
     paint("detail-error",html`<span>${last.error}</span>
       <button data-action="fork-codex" data-id="${last.id}">在新会话继续</button>`);
   }else if (!job && !last?.fork_job_id && (detail?.session ?? session)?.live_state === "attention") {
     paint("detail-error",html`<span>上次派发失败 · ${(detail?.session ?? session)?.live_detail || "后台执行异常"}</span>`);
+  } else if(detail?.session.engine==="agy" && (detail.session as {store?:string}).store==="agy-app"){
+    paint("detail-error",html`<span>桌面会话由 Antigravity CLI 接续 · 最近 48 条公开消息，长内容会摘录</span>`);
   } else if (detail || job) {
     paint("detail-error",html``);
   }
   const restored=!job&&reading.view.restore(c.key,detail);
-  if (!restored&&atEnd) stream.scrollTop = stream.scrollHeight;
+  if(restored)c.focusLatest=false;
+  else if(c.focusLatest&&detail){
+    reading.toLatestQuestion();
+    c.focusLatest=false;
+  }else if(atEnd) stream.scrollTop = stream.scrollHeight;
   reading.view.sync();
 }
 
+function nativeNotice(run?:ReturnType<typeof nativeRun>) {
+  const request=run?.delivery;
+  if(!run || request?.phase!=="confirm" || !request.token)return false;
+  paint("detail-error",html`<span>${request.reason}</span>
+    <button data-action="native-confirm" data-id="${run.id}">在原会话继续</button>`);
+  return true;
+}
 function roomNotice(room:Room) {
   paint("detail-error",room.missing?.length?html`部分原生会话暂未同步，已保留历史记录`:html``);
 }
 
 function readFailure(c:Conversation,err:unknown){
+  if(management?.view===c)management=undefined;
   // The worker can announce a thread before the session index is updated.
   // Allow a few regular polls to pick it up. Surface all other errors.
   const job=c.job;
@@ -886,6 +1170,10 @@ async function loadConversation(expand=false, loadedJob?:Job) {
       const same=!reply.revision&&!expand&&JSON.stringify(c.poly)===JSON.stringify(poly);
       const changeEngine=owner(poly)!==c.engine;
       const follow=replyEngine.value===c.engine&&c.dest===undefined&&!draft.value;
+      // Keep a draft addressed to its original thread while concurrent
+      // completions update the room's default owner.
+      if(c.dest===undefined&&draft.value&&replyTarget.value&&replyTarget.value!=="__missing__"&&
+          c.poly.owner!==poly.owner&&c.poly.events)c.dest=replyTarget.value;
       c.engine=owner(poly);
       c.session.poly=c.poly=poly;
       c.turnCount=limit;
@@ -983,7 +1271,7 @@ async function loadConversation(expand=false, loadedJob?:Job) {
           failedRun = run;
           c.continuation = undefined;
           notify(`派发失败：${run.error || "后台执行异常"}`);
-          if (!draft.value && run.prompt) {
+          if (!draft.value && run.prompt && !["active","pending","submitting","withdraw"].includes(run.native_delivery?.phase||"")) {
             draft.value = promptText(run.prompt);
             drafts.set(c.key, { text: draft.value, engine: replyEngine.value as Engine });
           }
@@ -1016,18 +1304,33 @@ async function loadConversation(expand=false, loadedJob?:Job) {
   }
 }
 
-function switchView(c?: Conversation) {
+function cursor(field:HTMLInputElement|HTMLTextAreaElement):Cursor{
+  return {range:[field.selectionStart??0,field.selectionEnd??0],direction:field.selectionDirection??"none",
+    scroll:field.scrollTop,left:field.scrollLeft};
+}
+function restoreCursor(field:HTMLInputElement|HTMLTextAreaElement,saved?:Cursor){
+  if(saved?.range)field.setSelectionRange(...saved.range,saved.direction);
+  field.scrollTop=saved?.scroll||0;
+  field.scrollLeft=saved?.left||0;
+}
+function replyDraft(c:Conversation):Draft{
+  return {intent:c.intent,text:draft.value,routes:at.routes(draft),engine:replyEngine.value as Engine,
+    dest:c.dest,share:includeContext.checked,...cursor(draft)};
+}
+function switchView(c?: Conversation,resuming=false) {
+  management=undefined;
+  if(current?.key!==c?.key)files.close();
   if (current) {
     if(!current.job)reading.view.leave(current.key,current.detail,current.turnCount);
-    if (draft.value || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
-      drafts.set(current.key,{text:draft.value,engine:replyEngine.value as Engine,dest:current.dest,share:includeContext.checked,
-        range:[draft.selectionStart,draft.selectionEnd],scroll:draft.scrollTop});
+    if (draft.value || current.intent || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
+      drafts.set(current.key,replyDraft(current));
     else drafts.delete(current.key);
   }
   detailVersion++;
   studio.leave();
   at.close();
   current = c;
+  loadTurns(current);
   closeDrawer();
   closeMobile();
   byId("new-task").hidden = !!c;
@@ -1039,18 +1342,24 @@ function switchView(c?: Conversation) {
   const saved = drafts.get(c.key);
   if(!c.job&&!c.detail)c.turnCount=reading.view.limit(c.key);
   c.dest=saved?.dest;
+  c.intent=saved?.intent;
   includeContext.checked=saved?.share??true;
   draft.value = saved?.text ?? "";
+  at.restoreRoutes(draft,saved?.routes);
   setEngine(replyEngine, saved?.engine ?? c.engine);
   paint("detail-error",html``);
   byId<HTMLDetailsElement>("history").open = false;
   byId<HTMLDetailsElement>("log-block").open = false;
   terminal("log", "");
-  setScope(conversationScope(c));
+  if(resuming)drawTree();
+  else setScope(conversationScope(c),!!(c.poly||c.parent||c.executionRoot));
+  c.focusLatest=!resuming&&!c.job;
   drawConversation(c, true);
-  if(saved?.range)draft.setSelectionRange(...saved.range);
-  draft.scrollTop=saved?.scroll||0;
-  stream.focus({ preventScroll: true });
+  // Repaint the exact frame we had. The normal poll will advance it without
+  // re-opening a job, changing the project or starting another detail read.
+  if(resuming)return;
+  restoreCursor(draft,saved);
+  reading.focusForReading();
   // app_job_status already returned the complete record for a direct open.
   // Dispatch responses still need their first job poll.
   if(!c.detail) void loadConversation(false,c.job?.log_tail!==undefined?c.job:undefined);
@@ -1088,6 +1397,18 @@ async function followSession(key:string) {
   openSession(detail.session,detail);
 }
 function openSession(session: Session, detail?:Detail) {
+  revealRow(session);
+  if(session.fork_parent)state.closedForks?.delete(session.fork_parent);
+  const execution=session.execution_root;
+  const origin=execution && (data?.sessions.find(s=>s.key===execution) ||
+    (current?.session?.key===execution ? current.session :
+      current?.executionRoot?.key===execution ? current.executionRoot : undefined));
+  if(origin && execution!==session.key){
+    state.polyOpen!.add(origin.key);
+    switchView({key:session.key,engine:session.engine,session,detail,executionRoot:origin});
+    drawDrawer();
+    return;
+  }
   const root=data?.sessions.find(s=>s.poly?.members.some(m=>m.key===session.key)) || (session.poly?session:undefined);
   if(root&&root.key!==session.key){
     state.polyOpen!.add(root.key);
@@ -1118,36 +1439,11 @@ function newTask(id?: string, focus = true) {
   if (focus) newPrompt.focus();
 }
 
-async function inject() {
-  const session = current?.detail;
-  if (!session || !canInject()) return;
-  const s = session.session;
-  const turns = session.poly ? (session.poly.events||[]).filter(e=>e.status==="done").slice(-2)
-    .map(e=>"[user] "+e.prompt+"\n["+engines[e.engine]+"] "+e.reply).join("\n") : session.turns.slice(-4).map(t => `[${t.role}] ${t.text}`).join("\n");
-  const res = await app.updateModelContext({
-    content: [{
-      type: "text",
-      text: `来自 ${engines[s.engine]} 会话「${s.title}」(${s.short_id})，目录 ${s.cwd || "默认"}\n${turns}`,
-      _meta: { "com.google.antigravity/ui": { label: `${engines[s.engine]} · ${s.title.slice(0, 24)}` } },
-    }],
-  });
-  notify(res && "isError" in res && res.isError ? "当前对话无法接收上下文" : "已注入当前对话");
-}
-
-async function openFile() {
+async function openFile(button:HTMLElement) {
   const path = data?.handoff.path;
-  if (!path || displayedScope !== (documentScope ?? state.activeProjectOrSpaceId)) return;
-  try {
-    if (!path.startsWith("/") || path.startsWith("//")) throw new Error();
-    const uri = "file://" + path.split("/").map(encodeURIComponent).join("/");
-    const res = await app.request(
-      { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } },
-      z.object({ isError: z.boolean().optional() }).passthrough()
-    );
-    if (res?.isError) notify("当前视图不支持在侧栏直接打开文件");
-  } catch {
-    notify("无法在侧栏打开交接单");
-  }
+  if (!path?.startsWith("/") || path.startsWith("//") || displayedScope !== (documentScope ?? state.activeProjectOrSpaceId)) return;
+  const cwd=path.replace(/\/\.agent-context\/HANDOFF\.md$/i,"");
+  await files.open(button,"file://"+path.split("/").map(encodeURIComponent).join("/"),cwd!==path?cwd:undefined);
 }
 
 let editing: Project | undefined;
@@ -1163,7 +1459,8 @@ function closeModal() {
 function showProject(parentId?: string, p?: Project) {
   if (!data) return;
   editing = p;
-  paint("modal", projectForm(data.projects, parentId || state.activeProjectOrSpaceId, !parentId, p));
+  paint("modal", projectForm(data.projects, parentId || state.activeProjectOrSpaceId, !parentId, p),true);
+  setupBindings(modal);
   modal.showModal();
 }
 
@@ -1247,13 +1544,162 @@ async function once(key: string, action: () => Promise<void>) {
   }
 }
 
+// Attaching is an explicit decision. Ordinary same-session replies never open this dialog.
+async function attachNative(item:Conversation,sendAfter=false,lockProject=false){
+  const source=item.session;
+  if(!data||!source||source.poly||confirmBox.open)return;
+  if(source.is_sidecar||["feishu","scheduled"].includes(source.session_kind||""))throw Error("托管会话不能接入主会话");
+  const project=conversationScope(item);
+  const defaultProject=targetProject(data.projects,project);
+  const rooms=sendAfter?[]:data.sessions.filter(s=>s.poly&&s.project_id===project&&s.live_state!=="running"&&!roomBusy(s.poly));
+  const original=draft.value;
+  const share=includeContext.checked;
+  paint("confirm",html`<form method="dialog" class="context-view attach-native">
+    <h2 id="confirm-title">接入主会话</h2>
+    <p class="clip" title="${source.title}">${source.title}</p>
+    <label>所属项目<select id="attach-project" ${lockProject&&"disabled"}>${projectOptions(data.projects)}</select></label>
+    <label id="attach-existing" hidden>主会话<select id="attach-room">
+      <option value="">新建主会话</option>
+      ${rooms.map(s=>html`<option value="${s.key}">${s.title}</option>`)}
+    </select></label>
+    <label>带入历史<select id="import-count">
+      <option value="0">仅同步后续</option><option value="1">最近一轮</option>
+      <option value="3">最近三轮</option><option value="60">当前可读历史（最多 60 条消息）</option>
+    </select></label>
+    <small>原生会话保留完整历史，后续对话同步到主会话。</small>
+    <footer><button value="cancel">取消</button><button value="ok" class="primary">${sendAfter?"接入并发送":"接入"}</button></footer>
+  </form>`,true);
+  const group=byId<HTMLSelectElement>("attach-project");
+  const room=byId<HTMLSelectElement>("attach-room");
+  const count=byId<HTMLSelectElement>("import-count");
+  group.value=defaultProject;
+  if(sendAfter&&share)count.value="3";
+  const choices=()=>{
+    byId("attach-existing").hidden=!rooms.length||group.value!==project;
+    room.value="";
+  };
+  group.onchange=choices;
+  choices();
+  confirmBox.returnValue="cancel";
+  confirmBox.showModal();
+  if(!await new Promise<boolean>(resolve=>confirmBox.addEventListener("close",()=>resolve(confirmBox.returnValue==="ok"),{once:true})))return;
+  if(sendAfter&&(current!==item||draft.value!==original||item.poly||item.parent))throw Error("会话或草稿已变化，请重新确认");
+  const existing=rooms.find(s=>s.key===room.value);
+  const destination=group.value;
+  const result=await tool<{root:string;room:Room}>("app_dispatch",{engine:"poly",prompt:"",
+    session_id:JSON.stringify({action:"attach",root:source.key,project,destination,room:existing?.key,version:existing?.poly?.version,count:Number(count.value)})});
+  if(!result.room||!result.root)throw Error("请刷新查看主会话，未发送指令");
+  const root=result.root;
+  const created=existing?{...existing,poly:result.room}:{...source,project_id:destination,poly:result.room,key:root,
+    id:root.slice(root.indexOf(":")+1),pinned:false,library_scope:"" as const,fork_parent:undefined};
+  state.expanded.add(destination);
+  const space=data.projects.find(p=>p.id===destination)?.parent_id;
+  if(space)state.expanded.add(space);
+  if(!sendAfter)state.polyOpen!.add(root);
+  if(state.pinnedOnly||state.query||state.engineFilter!=="all"||state.kindFilter!=="all"){
+    clearFilters();
+    state.expanded.add(destination);
+    if(space)state.expanded.add(space);
+  }
+  return {created,root,existing};
+}
+
 async function runAction(action: string, id: string, item=current) {
   const task = drawerTab==="records"?records.find(id):
     (drawerTab==="trace"&&traceInfo?.task.id===id?traceInfo.task:undefined) || data?.tasks.find(t => t.id === id);
   const project = data?.projects.find(p => p.id === id);
   const s = data?.sessions.find(item => item.key === id);
+  const room=item?.poly||item?.parent?.poly||item?.executionRoot?.poly;
+  const control=(args:Record<string,unknown>)=>tool<{root?:string}>("app_dispatch",{
+    engine:"poly",prompt:"",session_id:JSON.stringify({root:room?.root,...args})});
+  if(action==="session-memory"||action==="session-records"){
+    if(!item?.session)return;
+    const key=item.key;
+    const mode=action==="session-memory"?"notes":"list";
+    if(current?.key!==key){
+      const row=data?.sessions.find(s=>s.key===key);
+      if(!row)throw Error("会话已变化，请重新打开");
+      openSession(row);
+    }else closeMobile();
+    if(!current||current.key!==key||current.job||current.executionRoot)throw Error("会话已变化，请重新打开");
+    if(current.detail){
+      if(!studio.show(mode))throw Error("当前会话暂不可用");
+    }else{
+      management={view:current,mode};
+      if(item===current)await loadConversation();
+    }
+    return;
+  }
+  if(action.startsWith("queue-")){
+    try{await turns.change(action.slice(6),id)}
+    finally{if(action!=="queue-expand")loadTurns(current)}
+    return;
+  }
+  if(action.startsWith("turn-")){
+    if(!item||item!==current||pending.has(replyKey(item)))return;
+    turns.close();
+    replySettings.open=false;
+    if(action==="turn-new"){
+      if(!item.poly||separate.hidden||item.intent||mentions(draft.value).length)return;
+      item.dest=item.dest===""?undefined:"";
+      setupChoices(replyEngine);
+    }else if(action==="turn-clear"){
+      if(item.intent)item.intent=undefined;
+      else{item.dest=undefined;setupChoices(replyEngine)}
+    }else if(action==="turn-steer"||action==="turn-after"){
+      item.intent=turns.bind(action==="turn-steer"?"steer":"after",id);
+    }
+    drawControls(item);
+    draft.focus({preventScroll:true});
+    return;
+  }
+  if(action==="native-review"){reviewNative(id);return}
+  if(action.startsWith("decision-")){
+    if(action==="decision-link"){await tool("app_open_reference",{target:id});return}
+    if(!room)throw Error("请先打开主会话");
+    const card=byId("req-"+id);
+    const args=replyArgs(id,action.slice(9));
+    const buttons=card.querySelectorAll("button");
+    buttons.forEach(b=>b.disabled=true);
+    try{await control(args)}
+    finally{buttons.forEach(b=>b.disabled=false);await refresh(true)}
+    return;
+  }
   switch (action) {
-    case "mode":flow.setMode(!flow.active); break;
+    case "continue-stopped":{
+      if(!room||roomBusy(room)||!room.events?.some(e=>e.can_continue&&e.job===id))throw new Error("请刷新会话");
+      try{await control({action:"continue-stopped",job:id,version:room.version})}
+      finally{await refresh(true)}
+      break;
+    }
+    case "jump-request":document.querySelector(".decision")?.scrollIntoView({block:"center",behavior:"smooth"});break;
+    case "context-view":
+      if(room){paint("confirm",sharedView(room,replyTarget.value,includeContext.checked,!!mentions(draft.value).length),true);confirmBox.showModal()}
+      break;
+    case "exclude-turns":{
+      if(!room)break;
+      const seqs=id.split(",").map(Number);
+      await control({action:"exclude",seqs,exclude:!room.events?.find(e=>e.seq===seqs[0])?.excluded,version:room.version});
+      await refresh(true);break;
+    }
+    case "room-attach":{
+      if(!item?.session||item.session.poly)break;
+      const old=item.session.key;
+      const attached=await attachNative(item);
+      if(!attached)break;
+      const {root,created,existing}=attached;
+      await refresh(false);
+      const row=data?.sessions.find(s=>s.key===root)||created;
+      const saved=drafts.get(old);
+      const carry=current?.key===old?draft.value:saved?.text;
+      const dest=existing?"native/"+old:root;
+      if(carry)drafts.set(dest,{text:carry,engine:item.session.engine,share:saved?.share});
+      openSession(row);
+      if(existing&&carry)await runAction("poly-native",old);
+      drafts.delete(old);
+      break;
+    }
+    case "mode":flow.setMode(!flow.active);newPrompt.focus({preventScroll:true});break;
     case "reuse-flow":await previewFlow(id);break;
     case "step-settings":flow.settings(Number(id));break;
     case "add-step":case "remove-step":case "move-step":case "lower-step":flow.edit(action,Number(id));break;
@@ -1276,6 +1722,30 @@ async function runAction(action: string, id: string, item=current) {
       break;
     }
     case "record-page":records.navigate(id);break;
+    case "at-retry":{
+      const room=item?.poly;
+      if(!item||!room||roomBusy(room)||confirmBox.open)throw new Error("请等待当前协作完成后再试");
+      const [lead,number]=id.split(":");
+      const c=room.events?.find(e=>e.job===lead)?.coordination;
+      const step=c?.steps.find(s=>s.step===Number(number));
+      if(!c||!step?.retry?.length)throw new Error("步骤已更新，请刷新");
+      const args={root:room.root,project_id:conversationScope(item),version:room.version,
+        lead,step:step.step,expected_job_id:step.job||""};
+      paint("confirm",retryDialog(c,step),true);
+      confirmBox.returnValue="cancel";
+      confirmBox.showModal();
+      const proceed=await new Promise<boolean>(resolve=>confirmBox.addEventListener("close",
+        ()=>resolve(confirmBox.returnValue==="ok"),{once:true}));
+      if(!proceed)break;
+      if(current?.poly?.root!==args.root||current.poly.version!==args.version)throw new Error("会话已更新，请重新确认");
+      const form=new FormData(byId<HTMLFormElement>("retry-step"));
+      try{
+        await tool("app_mention_retry",{...args,downstream:form.has("downstream"),
+          ...(form.has("lookup")&&step.search?{search:step.search.signature}:{})});
+        notify("已提交第 "+step.step+" 步，已完成的步骤不会重复执行");
+      }finally{await refresh(true)}
+      break;
+    }
     case "at-visit":{
       const [engine,...parts]=id.split(":");
       const before=current;
@@ -1283,6 +1753,7 @@ async function runAction(action: string, id: string, item=current) {
       if(current===before&&response.session.key===id)openSession(response.session,response);
       break;
     }
+    case "fork-fold":toggle(state.closedForks!,id);drawTree();break;
     case "poly-fold":toggle(state.polyOpen!,id);drawTree();break;
     case "poly-native":{
       const parent=data?.sessions.find(x=>x.poly?.members.some(m=>m.key===id))||
@@ -1293,7 +1764,17 @@ async function runAction(action: string, id: string, item=current) {
       switchView({key:"native/"+id,engine:member.engine,session:nativeRow(parent,member),parent});
       break;
     }
-    case "back-poly":if(current?.parent)openSession(data?.sessions.find(s=>s.key===current?.parent?.key)||current.parent);break;
+    case "back-poly":{
+      const parent=current?.executionRoot||current?.parent;
+      if(parent)openSession(data?.sessions.find(s=>s.key===parent.key)||parent);
+      break;
+    }
+    case "library":await library.open();break;
+    case "archive-session":case "trash-session":{
+      const row=data?.sessions.find(s=>s.key===item?.session?.key);
+      if(row)await library.remove(row,action==="archive-session"?"archive":"trash");
+      break;
+    }
     case "pin":
       if(item?.session){
         await tool("app_session_preference",{engine:item.session.engine,session_id:item.session.id,pinned:!item.session.pinned});
@@ -1350,9 +1831,12 @@ async function runAction(action: string, id: string, item=current) {
     }
     case "route-session":await followRouteSession(id);break;
     case "close-drawer": closeDrawer(); break;
-    case "scope":
-      toggle(state.expanded, id);
-      setScope(id);
+    case "scope":changeFold(id,true);break;
+    case "kind":
+      if(Object.hasOwn(sessionKinds,id)&&id!==state.kindFilter){
+        state.kindFilter=id as TreeState["kindFilter"];
+        filterTree(state.engineFilter,search.value.trim());
+      }
       break;
     case "more": toggle(state.expandedSessions, id); drawTree(); break;
     case "history": toggle(state.history, id); drawTree(); break;
@@ -1374,9 +1858,7 @@ async function runAction(action: string, id: string, item=current) {
       drawTree();
       break;
     case "clear":
-      state.pinnedOnly = false;
-      search.value = "";
-      filterTree("all", "");
+      clearFilters();
       search.focus();
       break;
     case "pings":
@@ -1398,12 +1880,20 @@ async function runAction(action: string, id: string, item=current) {
         draft.focus();
       }
       break;
-    case "open-file": await openFile(); break;
     case "close-modal": closeModal(); break;
-    case "inject": await inject(); break;
     case "session": if (s) openSession(s); break;
     case "older-turns":if(current?.session?.key===id)await loadConversation(true);break;
     case "jump-latest":reading.toEnd();break;
+    case "native-confirm":{
+      const source=current,run=source && nativeRun(source,id);
+      const request=run?.delivery;
+      if(!source || !run || id!==run.id || request?.phase!=="confirm" || !request.token || confirmBox.open)return;
+      if(!await confirmAction("沿用 Codex 原会话设置？",(request.reason||"")+"。本轮沿用原会话权限。","确认发送",promptText(run.prompt)))return;
+      if(current!==source || nativeRun(source,id)?.delivery?.token!==request.token)return;
+      await tool("app_dispatch",{engine:"codex",prompt:"",return_job_id:id,workspace_approval:request.token});
+      await refresh(true);
+      break;
+    }
     case "fork-codex":{
       const source=current;
       if(!source || source.engine!=="codex" || !id || confirmBox.open)return;
@@ -1446,7 +1936,11 @@ async function runAction(action: string, id: string, item=current) {
       break;
     }
     case "stop": {
-      if (!id || !await confirmAction("停止执行？", "当前步骤会中断，后续步骤不会启动。", "停止")) return;
+      const run=current && nativeRun(current,id);
+      const phase=run?.id===id && run.delivery?.phase;
+      if(phase==="active"){notify("请在 Codex 原会话停止");return}
+      if (!id || !await (phase ? confirmAction("取消本次发送？","若 Codex 已接收，请在原会话中停止。","取消发送"):
+          confirmAction("停止执行？", "当前步骤会中断，后续步骤不会启动。", "停止"))) return;
       const res = await tool<{ message?: string }>("app_cancel_job", { job_id: id });
       notify(res.message || "已发送停止请求");
       await refresh(true);
@@ -1499,6 +1993,24 @@ async function runAction(action: string, id: string, item=current) {
   }
 }
 
+function finishDraft(c:Conversation,text:string,intent?:Intent,resetRoute=false){
+  const saved=drafts.get(c.key);
+  if(saved?.text===text&&saved.intent===intent)drafts.delete(c.key);
+  else if(saved?.intent===intent&&saved)saved.intent=undefined;
+  if(current?.key!==c.key||current.intent!==intent)return;
+  current.intent=undefined;
+  if(draft.value===text){
+    draft.value="";
+    if(resetRoute){current.dest=undefined;includeContext.checked=true}
+  }
+  replySettings.open=false;
+  drawControls(current);
+}
+function showQueued(item:{status:string;error?:string}){
+  notify(item.error||(item.status==="failed"?"未发送，请查看待发消息":"已加入待发队列"));
+  loadTurns(current);
+  schedulePoll();
+}
 async function submit(form: HTMLFormElement, run: boolean) {
   if (form.dataset.loading && !(form===newForm&&flow.active)) throw new Error("正在读取模型，请稍后再试");
   if (form.querySelector('[data-action="pick"]:disabled')) throw new Error("请先完成文件夹选择");
@@ -1507,7 +2019,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
   const list = (key: string) => value(key).split(key === "keywords" ? /[\n,，]+/ : /\n+/).map(s => s.trim()).filter(Boolean);
   const project_id = value("project_id");
   const engine = form===continuation?replyEngine.value:value("engine");
-  const prompt = value("prompt");
+  const prompt = String(fd.get("prompt") || "");
   const version = modalVersion;
   if(form.id==="reuse-flow-form"){
     if(!modal.open || !modal.contains(form))return;
@@ -1571,11 +2083,12 @@ async function submit(form: HTMLFormElement, run: boolean) {
     const creating = !editing;
     const kind = editing?.kind || value("kind");
     if (!value("name")) throw new Error("请填写名称");
+    if(data?.harness_projects_version!==1)throw new Error("项目设置服务版本较旧，请重新打开 Poly Hub 后再保存");
     const { project } = await tool<{ project: Project }>("app_upsert_project", {
       id: editing?.id, name: value("name"), kind,
       parent_id: kind === "group" ? "" : value("parent_id"),
       description: value("description"), cwds: directories(byId("project-folders")), keywords: list("keywords"),
-      agy_projects: list("agy_projects"), handoff_path: value("handoff_path"),
+      agy_projects: projectBindingsPayload(form), handoff_path: value("handoff_path"),
     });
     if (project.parent_id) state.expanded.add(project.parent_id);
     if (version === modalVersion) closeModal();
@@ -1586,39 +2099,105 @@ async function submit(form: HTMLFormElement, run: boolean) {
     return;
   }
 
-  const invited=mentions(prompt);
+  // Steer the exact acknowledged native turn. Treat @ tokens as literal
+  // user input and never fall through to a new turn on failure.
+  if(form===continuation&&current?.intent?.kind==="steer"){
+    if(!prompt.trim())throw Error("请填写补充内容");
+    if(data?.turns_version!==1)throw Error("补充通道暂不可用，草稿已保留");
+    const source=current;
+    const steering=current.intent;
+    try{
+      await turns.supplement(steering,prompt);
+      finishDraft(source,prompt,steering);
+      notify("原生助手已接收补充");
+    }finally{loadTurns(current)}
+    return;
+  }
+  // Linked native views do not offer @ delegation. The text belongs to
+  // their original recipient even when it names another assistant.
+  const nativeOnly=form===continuation&&!!(current?.parent||current?.executionRoot);
+  const invited=nativeOnly?[]:mentions(prompt);
+  const routed=invited.length?at.encode(form===continuation?draft:newPrompt,prompt):prompt;
+  if(invited.length&&data?.mention_routing!==1)throw new Error("协作服务还未更新，请重新进入 Poly Hub。草稿已保留。");
   if(invited.length>8)throw new Error("一轮最多安排 8 个 @ 步骤");
   if(invited.length&&!run)throw new Error("@ 编排请直接发送，或在助手名前加反斜杠作为普通文字保存");
-  if(invited.length&&form===continuation&&(current?.parent||!current||!sessionId(current)))
+  if(invited.length&&form===continuation&&(!current||!sessionId(current)))
     throw new Error("请在主会话中使用 @ 编排");
   at.close();
   const choice = selection(form);
   let started: Job | undefined;
   let target = current;
   if (form === continuation && target) {
-    if (!prompt) throw new Error("请填写执行指令");
+    if (!prompt.trim()) throw new Error("请填写执行指令");
     const from = sourceFor(target);
-    if (assign.disabled || activeJob(target)) return;
+    const modern=data?.turns_version===1;
+    const intent=target.intent;
+    if(assign.disabled||(!modern&&activeJob(target)))return;
+    if(!modern&&intent)throw Error("服务暂不支持此发送方式，草稿已保留");
+    turns.close();
     const customTarget=target.dest!==undefined && target.dest!==from.engine+":"+from.sessionId;
+    if(target.executionRoot && (engine!==from.engine || customTarget))
+      throw new Error("请返回主会话切换助手");
     if(target.poly||target.parent||engine!==from.engine||invited.length||customTarget){
-      if(!from.sessionId||roomBusy(target.poly))throw new Error("请等待当前会话就绪");
+      if(!from.sessionId||(!modern&&roomBusy(target.poly)))throw new Error("请等待当前会话就绪");
       const parent=target.parent;
-      const room=target.poly||parent?.poly;
-      const root=room?.root||from.engine+":"+from.sessionId;
+      let room=target.poly||parent?.poly;
+      let root=room?.root||from.engine+":"+from.sessionId;
       if(!parent&&byId("route-tools").hidden)throw new Error("该会话不支持切换助手");
       const dest=parent?target.engine+":"+from.sessionId:replyTarget.value;
-      if(dest==="__missing__")throw new Error("请重新选择原生会话");
-      const kind=parent?"native":"say";
+      if(dest==="__missing__")throw new Error(byId("reply-target-field").hidden?
+        "原生会话已不可用，请重新选择助手后再发送":"请重新选择原生会话");
+      const kind=parent?"native":modern&&target.dest===""&&!invited.length?"call":"say";
       const before=draft.value;
-      const {job}=await tool<{job:Job}>(invited.length?"app_mention_send":"app_poly_send",{
-        root,version:room?.version||0,project_id:parent?.project_id||from.projectId,engine,
-        target:dest,...(invited.length?{invited,token:requestId()}:{kind}),prompt,include:!parent&&includeContext.checked,...choice
-      });
+      let newLock="";
+      const share=!parent&&includeContext.checked;
+      if(!room&&target.session){
+        const old=target.key;
+        const attached=await attachNative(target,true,!!dest&&dest!==root);
+        if(!attached)return;
+        root=attached.root;
+        room=attached.created.poly!;
+        if(current!==target||draft.value!==before){
+          await refresh(false);
+          throw Error("已接入主会话，草稿已变化，未发送指令");
+        }
+        target.key=root;
+        target.session=attached.created;
+        target.poly=room;
+        target.detail=undefined;
+        drafts.delete(old);
+        newLock=replyKey(target);
+        pending.add(newLock);
+        setScope(attached.created.project_id);
+        drawControls(target);
+      }
+      let job:Job;
+      try{
+        const method=invited.length?"app_mention_send":"app_poly_send";
+        const args={
+          root,version:room?.version||0,project_id:parent?.project_id||target.session?.project_id||from.projectId,engine,
+          target:dest,...(modern&&!dest&&(target.dest===""||engine!==from.engine)?{continuation_mode:"new"}:{}),
+          ...(invited.length?{invited,token:requestId()}:{kind}),prompt:routed,include:share,...choice
+        };
+        if(modern){
+          const result=await turns.submit(method,args,intent);
+          if(result.queued){
+            finishDraft(target,before,intent,true);
+            showQueued(result.queued);
+            return;
+          }
+          job=result.job!;
+        }else ({job}=await tool<{job:Job}>(method,args));
+      }catch(err){
+        if(newLock)await refresh(true);
+        throw err;
+      }finally{if(newLock)pending.delete(newLock)}
       if(drafts.get(target.key)?.text===before)drafts.delete(target.key);
       if(current?.key===target.key){
         target=current;
         const unchanged=draft.value===before;
         if(unchanged)draft.value="";
+        if(target.intent===intent)target.intent=undefined;
         replySettings.open=false;
         if(parent){
           if(parent.poly)parent.poly.version++;
@@ -1627,17 +2206,17 @@ async function submit(form: HTMLFormElement, run: boolean) {
           const base=target.session;
           const first:Room=room||{root,version:0,owner:root,members:[
             {key:root,engine:from.engine,label:from.title,ack:0,last:0}]};
-          target.poly={...first,version:first.version+1,events:undefined};
+          target.poly={...first,version:first.version+1,events:modern?first.events:undefined};
           target.job=target.continuation=undefined;
           target.key=root;
           target.session=base?{...base,poly:target.poly}:({...data?.sessions.find(x=>x.key===root),
              key:root,id:from.sessionId,engine:from.engine,title:from.title,project_id:from.projectId,
              cwd:from.cwd,poly:target.poly} as Session);
-          target.detail=undefined;
+          if(!modern)target.detail=undefined;
           if(unchanged){
             target.dest=undefined;
             includeContext.checked=true;
-            setEngine(replyEngine,engine as Engine);
+            setEngine(replyEngine,kind==="call"?target.engine:engine as Engine);
           }
           if(kind==="say")target.engine=engine as Engine;
         }
@@ -1645,11 +2224,20 @@ async function submit(form: HTMLFormElement, run: boolean) {
       await refresh(true);
       return;
     } else {
-      const result = await tool<{ job: Job }>("app_dispatch", {
-        project_id: from.sessionId ? from.projectId : targetProject(data?.projects || [], from.projectId),
+      const args={
+        project_id: from.sessionId||target.job ? from.projectId : targetProject(data?.projects || [], from.projectId),
         engine, session_id: from.sessionId || undefined, cwd: from.cwd, extra_dirs: from.extra_dirs, prompt, ...choice,
-      });
-      started = result.job;
+      };
+      if(modern){
+        const result=await turns.submit("app_dispatch",args,intent,from.sessionId?undefined:target.job?.id);
+        if(result.queued){
+          finishDraft(target,prompt,intent);
+          showQueued(result.queued);
+          return;
+        }
+        started=result.job;
+        if(current?.key===target.key&&current.intent===intent)current.intent=undefined;
+      }else started=(await tool<{job:Job}>("app_dispatch",args)).job;
     }
     if(current?.key===target.key)target=current;
     if(current===target){
@@ -1658,28 +2246,37 @@ async function submit(form: HTMLFormElement, run: boolean) {
     }
     if (drafts.get(target.key)?.text === fd.get("prompt")) drafts.delete(target.key);
   } else if (form === newForm) {
-    if (!prompt) throw new Error("请填写任务指令");
+    if (!prompt.trim()) throw new Error("请填写任务指令");
     const paths = directories(folders);
     const payload = { project_id, engine, prompt, ...choice, cwd: paths[0], extra_dirs: paths.slice(1) };
     if (run) {
-      if(invited.length){
-        const {job,root,room}=await tool<{job:Job;root:string;room:Room}>("app_mention_send",{
-          ...payload,token:requestId(),invited
-        });
+      const result=await tool<{job:Job;root?:string;room?:Room}>(invited.length?"app_mention_send":"app_dispatch",
+        invited.length?{...payload,prompt:routed,token:requestId(),invited}:payload);
+      if(result.root&&result.room){
+        const {job,root,room}=result;
+        // Only a successful creation can take us out of an incompatible
+        // filter. Do not disturb a different view while a send is in flight.
+        if(current===target && newPrompt.value===fd.get("prompt") &&
+            (state.kindFilter==="native" || state.pinnedOnly || state.query ||
+             state.engineFilter!=="all" && state.engineFilter!==engine))clearFilters(false);
+        state.expanded.add(project_id);
+        const space=data?.projects.find(row=>row.id===project_id)?.parent_id;
+        if(space)state.expanded.add(space);
+        if(form===newForm&&newPrompt.value===fd.get("prompt")){setDirectories(folders, [], projectFolders());showCwd(false)}
         if(newPrompt.value===fd.get("prompt"))newPrompt.value="";
         at.sync(newPrompt,true);
         await refresh(false);
         if(current===target&&!newPrompt.value){
           const row=data?.sessions.find(s=>s.key===root);
           const session=row||{id:root.slice(root.indexOf(":")+1),key:root,engine:job.engine,project_id:project_id,
-            title:prompt.slice(0,60),cwd:job.cwd,live_state:"running",poly:room} as Session;
+            title:prompt.trim().slice(0,60),cwd:job.cwd,live_state:"running",poly:room} as Session;
           openSession({...session,poly:session.poly||room});
         }
         return;
       }
-      started = (await tool<{ job: Job }>("app_dispatch", payload)).job;
+      started=result.job;
     } else {
-      await tool("app_create_task", { ...payload, title: prompt.split("\n")[0].slice(0, 48), run_immediately: false });
+      await tool("app_create_task", { ...payload, title: prompt.trim().split("\n")[0].slice(0, 48), run_immediately: false });
     }
     if (newPrompt.value === fd.get("prompt")) newPrompt.value = "";
     if (JSON.stringify(paths) === JSON.stringify(directories(folders)) && !newPrompt.value) {
@@ -1708,6 +2305,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
 
 const extras=byId<HTMLDetailsElement>("compose-extra");
 function closeReplyOptions(target:Element){
+  if(!target.closest("#turn-options"))turns.close();
   if(extras.open&&!extras.contains(target))extras.open=false;
   if(replySettings.open&&!replySettings.contains(target))replySettings.open=false;
 
@@ -1736,6 +2334,7 @@ listen(document,"click", event => {
   const b = element.closest<HTMLButtonElement>("button[data-action]");
   if (!b || b.disabled) return;
   const { action = "", id = "" } = b.dataset;
+  if(action==="open-file"){void openFile(b);return}
   if(action==="more-session"){sessionMenu.toggle(b);return}
   const inMenu=sessionMenu.panel.contains(b);
   const item=inMenu?sessionMenu.target:current;
@@ -1754,7 +2353,7 @@ listen(document,"click", event => {
 });
 listen(document,"submit", event => {
   const form = event.target as HTMLFormElement;
-  if (confirmBox.contains(form)) return;
+  if (confirmBox.contains(form)||byId("queue-edit").contains(form)) return;
   event.preventDefault();
   extras.open=false;
   const run = (event.submitter as HTMLButtonElement | null)?.value === "run";
@@ -1808,7 +2407,7 @@ listen(document,"change", event => {
   if (el === newEngine || el === replyEngine) {
     if(el===newEngine){setEngine(el,el.value as Engine);drawComposer()}
     if (el === replyEngine && current) {
-      current.dest=undefined;
+      if(!current.poly||current.dest!=="")current.dest=undefined;
       setEngine(el,el.value as Engine);
       at.close();drawControls(current);
     }
@@ -1891,11 +2490,12 @@ listen(document,"compositionend", event => {
 });
 
 listen(document,"keydown", event => {
-  if(byId<HTMLDialogElement>("studio").open)return;
-  if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented || confirmBox.open) return;
+  if(library.dialog.open||byId<HTMLDialogElement>("studio").open)return;
+  if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented || confirmBox.open || byId<HTMLDialogElement>("queue-edit").open) return;
   const target=event.target;
   const step=target instanceof Element ? target.closest<HTMLElement>(".flow-step") : null;
   if (event.key === "Escape") {
+    if(turns.dismiss()){event.preventDefault();return}
     if(extras.open){event.preventDefault();extras.open=false;extras.querySelector("summary")?.focus();return}
     pendingResult=undefined;
     if(drawer.open && drawerTab==="handoff")closeDrawer();
@@ -1914,13 +2514,14 @@ listen(document,"keydown", event => {
       cwdButton.focus();
     } else if (step?.querySelector(".step-panel:not([hidden])")) {
       flow.settings(Number(step.dataset.index));
-    } else if (target instanceof Element && target.closest("#tree,#engines")) {
+    } else if (target instanceof Element && target.closest("#tree,#engines,#session-kinds")) {
       search.focus();
       search.select();
     } else if (event.target === search && (search.value || state.query)) {
       search.value = "";
       filterTree(state.engineFilter, "");
     } else if (mobileOpen) closeMobile();
+    else if(files.active)files.close();
     else return;
     event.preventDefault();
     return;
@@ -1937,7 +2538,7 @@ listen(document,"keydown", event => {
       if(!event.repeat)searchKey(event.key);
       return;
     }
-    if(!event.altKey && navigate(event,id=>{toggle(state.expanded,id);drawTree()})){
+    if(!event.altKey && navigate(event,changeFold)){
       event.preventDefault();
       return;
     }
@@ -2029,13 +2630,30 @@ function boot() {
   applyDocumentTheme(matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   if(restore){
     Object.assign(state,restore.state);
+    Reflect.deleteProperty(state,"agentOpen");
+    // Merge both 2.4.0 trees in memory, including a temporary search view.
+    // Copy the sets: a failed mount must not mutate the outgoing UI.
+    state.expanded=projectFolds(state.expanded);
+    state.history=projectFolds(state.history);
+    state.expandedSessions=projectFolds(state.expandedSessions);
     restoreChoices(restore.choices);
     auto=restore.auto;
     sessionLimit=restore.sessionLimit;
     lastLaunch=restore.lastLaunch;
-    beforeSearch=restore.limitExpanded;
+    beforeSearch=restore.limitExpanded&&projectFolds(restore.limitExpanded);
     activeBeforeSearch=restore.activeBeforeSearch;
-    search.value=state.query;
+    const native=restore.native;
+    search.value=native?.search.text??state.query;
+    if(native){
+      loadedProjectFolds=true;
+      revealScope=false;
+      byId("filter-options").hidden=!native.filtersOpen;
+      byId("session-filters").setAttribute("aria-expanded",String(native.filtersOpen));
+      newPrompt.value=native.fresh.text;
+      at.restoreRoutes(newPrompt,native.fresh.routes);
+      progressView.resume(native.progress);
+      restoreResponses(native.responses);
+    }
     setEngine(newEngine,restore.newEngine);
   }
   sidebar(!narrow.matches&&!restore?.collapsed);
@@ -2069,8 +2687,34 @@ function connectedView(){
     const saved=restore;
     restore=undefined;
     drawDashboard(saved.data);
-    if(saved.conversation)switchView(saved.conversation);
-    byId("tree").scrollTop=saved.treeTop;
+    const native=saved.native;
+    if(saved.conversation){
+      const c=saved.conversation;
+      if(!saved.state.kindFilter){
+        const selected=c.executionRoot||c.parent||c.session;
+        if(selected)revealRow(selected);
+      }
+      switchView(c,!!native);
+    }
+    if(native){
+      displayedVersion=dashboardVersion;
+      showNotice();
+      if(native.focus==="stream")reading.focusForReading();
+      else if(native.focus)({reply:draft,new:newPrompt,search})[native.focus].focus({preventScroll:true});
+      restoreCursor(search,native.search);
+      restoreCursor(newPrompt,native.fresh);
+      if(current)restoreCursor(draft,drafts.get(current.key));
+      reading.view.resume(native.viewport);
+      requestAway();
+    }
+    const tree=byId("tree");
+    tree.scrollTop=saved.treeTop;
+    if(saved.conversation&&(!saved.state.kindFilter||"agentOpen" in saved.state)){
+      // Older snapshots had separate projects or per-assistant folders.
+      const selected=tree.querySelector<HTMLElement>('.poly-children [aria-current=true]')||
+        tree.querySelector<HTMLElement>('.session[aria-current=true]');
+      selected?.scrollIntoView?.({block:"nearest",inline:"nearest"});
+    }
     paint("engines",filters(state.engineFilter,data));
     schedulePoll();
   }
@@ -2103,26 +2747,56 @@ cleanup(()=>{
   window.clearInterval(runningTimer);
   for(const id of [pollTimer,searchTimer,toastTimer])window.clearTimeout(id);
 });
+// The first WebKit view is marked by App.connect(), after mount begins.
+function isStandalone(){return document.documentElement.dataset.native==="true"}
 function readyForUpdate(){
-  if(!connected||!data||pending.size||pendingForks.size||activeCalls||pendingResult||composing||
-    serviceOffline||data.counts.active_jobs||flow.active||newPrompt.value||draft.value||
-    replySettings.open||mobileOpen||!maintenance.hidden||search.value.trim()!==state.query||
+  if(!connected||!data||files.active||pending.size||activeCalls||pendingResult||composing||
+    serviceOffline||flow.active||
+    library.dialog.open||replySettings.open||byId<HTMLDetailsElement>("turn-options").open||byId<HTMLDialogElement>("queue-edit").open||mobileOpen||!maintenance.hidden||search.value.trim()!==state.query||
     !byId("cwd-field").hidden||directories(folders).length||byId<HTMLDetailsElement>("history").open||byId<HTMLDetailsElement>("log-block").open||
-    document.querySelector('[aria-expanded="true"][aria-haspopup="menu"],[aria-busy="true"]'))return false;
-  if(current && (activeJob(current)||current.expanding||current.dest!==undefined||!includeContext.checked||
+    document.querySelector('#choice-menu,[aria-expanded="true"][aria-haspopup="menu"],[aria-busy="true"]'))return false;
+  if(isStandalone()){
+    // An active Harness can outlive this view. Only wait for partial edits,
+    // uncommitted actions or a frame that cannot be reconstructed faithfully.
+    return !assign.disabled&&!current?.expanding&&(!current||!!current.detail||!!current.job)&&
+      !document.querySelector('dialog[open],#mention-list:not([hidden]),#message-menu:not([hidden]),#compose-extra[open],.decision :focus');
+  }
+  if(pendingForks.size||data.counts.active_jobs||newPrompt.value||draft.value)return false;
+  if(current && (current.intent||activeJob(current)||current.expanding||current.dest!==undefined||!includeContext.checked||
     replyEngine.value!==current.engine||!reading.view.atEnd))return false;
   return true;
 }
 const checkUpdate=sidebarUpdates(app,version,readyForUpdate,():Snapshot=>{
-  // Keep drafts from other conversations only in memory. A visible draft
-  // prevents the swap, including while the new resource is being verified.
+  // Only pass plain state within this window. Never write a transcript,
+  // pending answer, routing choice or draft to the host or browser storage.
+  const standalone=isStandalone();
   const keep=new Map(drafts);
-  if(current)keep.delete(current.key);
+  if(current){
+    if(standalone)keep.set(current.key,replyDraft(current));
+    else keep.delete(current.key);
+  }
+  const focused=document.activeElement;
+  const native:NativeSnapshot|undefined=standalone?{
+    fresh:{text:newPrompt.value,routes:at.routes(newPrompt),engine:newEngine.value as Engine,...cursor(newPrompt)},
+    search:{text:search.value,...cursor(search)},filtersOpen:!byId("filter-options").hidden,
+    focus:focused===draft?"reply":focused===newPrompt?"new":focused===search?"search":focused===stream?"stream":undefined,
+    viewport:reading.view.snapshot(),progress:progressView.snapshot(),responses:savedResponses(),
+    pendingForks:new Set(pendingForks),
+  }:undefined;
   return {data:data!,state,auto,sessionLimit,lastLaunch,drafts:keep,choices:savedChoices(),
     newEngine:newEngine.value as Engine,treeTop:byId("tree").scrollTop,
     collapsed:desktopCollapsed,limitExpanded:beforeSearch,activeBeforeSearch,
-    conversation:current?{...current,detail:undefined}:undefined};
-},notify);
+    native,conversation:current?{...current,detail:native?current.detail:undefined}:undefined};
+},notify,()=>{
+  // CSS can move the paragraph without resizing its scroll container.
+  const bottom=stream.scrollHeight-stream.clientHeight-stream.scrollTop<2;
+  const align=bottom?undefined:reading.view.pin();
+  return ()=>{
+    if(bottom)stream.scrollTop=stream.scrollHeight;
+    else align?.();
+    reading.view.sync();
+  };
+});
 boot()?.catch(err => {
   paint("notice", html`<span class="error">Poly Hub 初始化失败 · ${message(err)}</span>`);
 });

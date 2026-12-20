@@ -2,7 +2,8 @@
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {realpath,stat} from "node:fs/promises";
-import {fileURLToPath} from "node:url";
+import {fileURLToPath,pathToFileURL} from "node:url";
+import {previewFile} from "./file-preview.mjs";
 import path from "node:path";
 import os from "node:os";
 
@@ -10,7 +11,7 @@ const run=promisify(execFile);
 const unsafe=/[\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069]/;
 const inside=(base,file)=>file===base||file.startsWith(base+path.sep);
 const docs=/\.(?:pdf|txt|md|markdown|csv|tsv|rtf|docx?|xls[xb]?|pptx?|key|pages|numbers|html?|png|jpe?g|gif|webp|heic|mov|mp4|mp3|wav|m4a)$/i;
-const code=/\.(?:py|ts|tsx|js|jsx|mjs|cjs|jsonl?|swift|go|rs|c|cc|cpp|h|java|css|toml|ya?ml|log|sql|xml|vue|tex)$/i;
+const code=/\.(?:py|ts|tsx|js|jsx|mjs|cjs|jsonl?|swift|go|rs|c|cc|cpp|h|java|css|toml|ya?ml|log|sql|xml|vue|tex|sh|bash|zsh|rb|php|kt|dart|scala|ini|mdx|svg|ipynb)$/i;
 const location=/(?:#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:\d+(?::\d+)?)$/i;
 function localPath(raw){
   const input=raw.replace(location,"");
@@ -61,7 +62,24 @@ export async function referenceAction({target,cwd}){
   if(code.test(file))return {args:["-b","com.apple.TextEdit",file],mode:"text"};
   return {args:["-R",file],mode:"reveal"};
 }
+// Internal addresses keep the 1.6.x app-only tool contract stable. The link
+// parser accepts neither scheme from Markdown. Neither request launches an app.
+async function prepare(input,request){
+  const target=input.target.slice(request[0].length);
+  const {mode,args}=await referenceAction({target,cwd:input.cwd});
+  if(mode==="web")throw Error("需要本地文件");
+  const file=args.at(-1);
+  if(mode==="reveal"||!(await stat(file)).isFile())return {ok:true,mode:"system"};
+  const n=Number(target.match(/(?:#L|:)(\d+)(?:C\d+|:\d+|-L?\d+(?:C\d+)?)?$/i)?.[1]);
+  const line=Number.isSafeInteger(n)&&n>0?n:undefined;
+  if(request[1]==="resolve")return {ok:true,mode:"host",path:file,uri:pathToFileURL(file).href,line};
+  const name=path.basename(file);
+  const view=await previewFile(file,input.cwd,Number(request[2]),mode);
+  return {ok:true,mode:"panel",name,line,dir:path.dirname(file),...view};
+}
 export async function openReference(input,launch=run){
+  const request=input.target?.match(/^poly-hub:(resolve|preview\/([1-9]\d{0,5}))\//);
+  if(request)return prepare(input,request);
   const {args,mode}=await referenceAction(input);
   try{
     await launch("/usr/bin/open",args,{timeout:8000});

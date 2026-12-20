@@ -30,7 +30,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_PY = path.join(__dirname, "bridge.py");
 const DEFAULT_HTML_PATH = path.join(__dirname, "..", "ui", "dist", "app.html");
 const html = await fs.readFile(process.env.AGENT_HUB_APP_HTML || DEFAULT_HTML_PATH, "utf-8");
-const APP_VERSION = "1.6.3";
+// Read the installed package identity. UI releases do not change executable server bytes.
+const manifest=[".codex-plugin/plugin.json","plugin.json","../package.json"]
+  .map(name=>path.resolve(__dirname,"..",name)).find(p=>existsSync(p));
+if(!manifest)throw Error("找不到 Poly Hub 版本信息");
+const APP_VERSION = JSON.parse(await fs.readFile(manifest,"utf8")).version;
+if(!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(APP_VERSION))throw Error("无效的 Poly Hub 版本信息");
 const APP_SHA = createHash("sha256").update(html).digest("hex");
 const APP_URI = `ui://agent-hub/app-${APP_VERSION}-${APP_SHA.slice(0,12)}.html`;
 // Build identity comes only from this installed Codex package. Never resolve
@@ -38,7 +43,7 @@ const APP_URI = `ui://agent-hub/app-${APP_VERSION}-${APP_SHA.slice(0,12)}.html`;
 const sidebarRelease = process.env.POLY_HUB_CODEX==="1" ? Object.freeze({
   version:APP_VERSION,format:1,sha256:APP_SHA
 }) : undefined;
-// Retain this ignored optional field so already-open 1.6.x sidebars can route
+// Keep the optional approval token so already-open 1.6.x sidebars can route
 // requests to the new handler. Removing it changes the MCP contract hash.
 const legacyWorkspaceApproval = z.string().regex(/^[a-f0-9]{64}$/).optional();
 const APP_ONLY_META = { ui: { visibility: ["app"] } };
@@ -146,7 +151,7 @@ function registerAppOnlyTool(server, name, description, inputSchema, handler) {
 // Desktop uses the local server icon for static MCP entrypoints.
 const logo = await fs.readFile(path.join(__dirname,"..","assets","logo.svg"),"base64");
 const server = new McpServer(
-  { name: "agent-hub", version: "1.6.3", title:"Poly Hub",
+  { name: "agent-hub", version: APP_VERSION, title:"Poly Hub",
     icons:[{src:`data:image/svg+xml;base64,${logo}`,mimeType:"image/svg+xml",sizes:["any"]}] },
   { capabilities: { tools: {}, resources: {} } }
 );
@@ -449,8 +454,17 @@ registerAppOnlyTool(
     handoff_path: z.string().optional(),
     color: z.string().optional(),
   }),
-  async (args) =>
-    callBridge("upsert-project", ["--payload", JSON.stringify(args)])
+  async (args) => {
+    // Retained sidebar connections validate the 2.0.2 string-array contract
+    // before forwarding to this handler. Decode only the tagged v1 payload.
+    const wire=args.agy_projects;
+    if(wire?.[0]==="@poly/harness-projects/v1"){
+      if(wire.length!==2)throw Error("Harness 项目名数据不完整");
+      const {agy_projects,...project}=args;
+      return callBridge("upsert-project",["--payload",JSON.stringify({...project,harness_projects:JSON.parse(wire[1])})]);
+    }
+    return callBridge("upsert-project", ["--payload", JSON.stringify(args)]);
+  }
 );
 
 registerAppOnlyTool(
@@ -641,6 +655,11 @@ privateAction("app_mention_preferences","Read or change per-agent defaults for m
   action:z.enum(["get","save"]),revision:z.number().int().nonnegative().optional(),
   agents:z.array(z.object(mentionChoice).strict()).max(4).optional()
 }).strict(),"mention-settings");
+privateAction("app_mention_retry","Retry one confirmed step and optionally its unstarted dependents",z.object({
+  root:z.string().min(1).max(500),project_id:z.string().min(1),version:z.number().int().nonnegative(),
+  lead:z.string().min(1).max(90),step:z.number().int().min(1).max(8),expected_job_id:z.string().max(90),
+  downstream:z.boolean(),search:z.string().regex(/^[0-9a-f]{64}$/).optional()
+}).strict(),"mention-retry");
 privateAction("app_mention_send","Coordinate the agents named in a single message and return to the lead",z.object({
   workspace_approval: legacyWorkspaceApproval,
   ...mentionChoice,root:z.string().min(1).max(500).optional(),project_id:z.string().min(1),target:z.string().default(""),
@@ -674,7 +693,8 @@ privateAction("app_poly_send", "Send one turn, switch assistant or make a one-of
   workspace_approval: legacyWorkspaceApproval,
   root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
   version:z.number().int().nonnegative(),kind:z.enum(["say","call","native"]),
-  prompt:z.string().trim().min(1).max(48000),include:z.boolean().optional(),
+  continuation_mode:z.enum(["auto","reuse","new","fork"]).default("auto"),
+  prompt:z.string().max(48000).regex(/\S/),include:z.boolean().optional(),
   model:z.string().optional(),reasoning_effort:z.string().optional()
 }).strict(),"poly-send");
 privateAction("app_fork_codex", "Fork a Codex conversation after a confirmed active-writer failure", z.object({
@@ -714,6 +734,11 @@ privateAction("app_handoff_context", "Preview source excerpts without dispatchin
   project_id: z.string(), source_engine: engineId, source_session_id: z.string().optional(),
   parent_task_id: z.string().optional(), source_job_id: z.string().optional(),
 }), "handoff-context");
+privateAction("app_session_library","Manage the selected conversation from the Poly Hub sidebar",z.object({
+  action:z.enum(["list","archive","trash","restore","purge","retry"]),
+  key:z.string().min(1).max(200).optional(),scope:z.string().max(16).refine((v)=>["","codex","kimi","agy"].includes(v),"invalid scope").optional(),
+  revision:z.string().regex(/^[0-9a-f]{32}$/).optional(),confirm:z.string().max(200).optional(),
+}).strict(),"session-library");
 privateAction("app_session_preference", "Pin or rename a session only in Poly Hub", z.object({
   engine: engineId, session_id: z.string().min(1), alias: z.string().max(80).optional(),
   pinned: z.boolean().optional(),

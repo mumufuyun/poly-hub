@@ -34,9 +34,16 @@ try{
   const a=await connect(resolve(base,config.command),config.args,resolve(base,config.cwd),installed?{}:{AGENT_HUB_DATA_DIR:dir});
   const b=await connect(process.execPath,[join(ant,"server/index.mjs"),"--data-dir="+dir],ant);
   const expected=await readFile(join(ant,"ui/dist/app.html"),"utf8");
-const appUri=`ui://agent-hub/app-1.6.3-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.5.1-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
   for(const c of clients){
     const api=await c.listTools();
+    assert.deepEqual(api.tools.find(t=>t.name==="app_session_library")?._meta.ui.visibility,["app"]);
+    assert.ok(Array.isArray((await call(c,"app_session_library",{action:"list"})).items));
+    const retry=api.tools.find(t=>t.name==="app_mention_retry");
+    assert.deepEqual(retry?._meta.ui.visibility,["app"]);
+    const bad=await c.callTool({name:retry.name,arguments:{root:"codex:test",project_id:"unassigned",version:0,
+        lead:"missing",expected_job_id:"missing",step:3,downstream:true}});
+    assert.ok(bad.isError || bad.structuredContent?.ok===false);
     const studio=api.tools.find(t=>t.name==="app_studio");
     assert.ok(studio?._meta.ui.visibility.includes("app"));
     for(const action of ["branch","flow","parallel","save","retire","combine","report"])

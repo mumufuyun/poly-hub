@@ -30,7 +30,7 @@ import json,sys,pathlib,uuid
 a=sys.argv
 if '-o' in a:
     print(json.dumps(dict(type='thread.started',thread_id=str(uuid.uuid4()))))
-    verify='· 验证】' in a[-1].splitlines()[0]
+    verify='· 验证】' in a[-1].split('【本轮用户指令】')[-1]
     result='日期符合' + ('\\nHUB_CHECK: FAIL' if pathlib.Path('fail').exists() else '\\nHUB_CHECK: PASS') if verify else '已执行测试'
     pathlib.Path(a[a.index('-o')+1]).write_text(result)
 else:

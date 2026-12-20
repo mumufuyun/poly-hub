@@ -38,11 +38,11 @@ await writeFile(launcher,["#!/bin/sh","set -eu",'umask 077','export POLY_HUB_COD
   'exec node server/index.mjs --data-dir="${AGENT_HUB_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/agent-hub}"',
   ""].join("\n"));
 await chmod(launcher,0o755);
-for(const name of ["LICENSE","ui/dist/app.html","assets/logo.svg","server/mention-plan.schema.json",
+for(const name of ["LICENSE","ui/dist/app.html","assets/logo.svg","server/mention-plan.schema.json","server/kimi-readonly.md",
     ...(await readdir(join(source,"server"))).filter(x=>/\.(py|tsv|swift)$/.test(x)).map(x=>"server/"+x)])
   await copyFile(join(source,name),join(plugin,name));
 await copyFile(join(source,"codex/SKILL.md"),join(plugin,"skills/agent-hub/SKILL.md"));
-await build({entryPoints:[join(source,"server/index.mjs")],bundle:true,format:"esm",platform:"node",
+await build({absWorkingDir:source,entryPoints:[join(source,"server/index.mjs")],bundle:true,format:"esm",platform:"node",
   banner:{js:'import {createRequire as __createRequire} from "node:module"; const require = __createRequire(import.meta.url);'},
   target:"node22",outfile:join(plugin,"server/index.mjs")});
 if (process.env.POLY_HUB_NATIVE_WINDOW==="1") await buildWindow(source,plugin,info.version,process.argv[3]);

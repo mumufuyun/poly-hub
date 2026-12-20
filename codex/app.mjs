@@ -3,7 +3,7 @@ import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
-import {copyFile,writeFile,mkdir,mkdtemp,rm} from "node:fs/promises";
+import {copyFile,writeFile,mkdir,mkdtemp,rm,readFile,readdir} from "node:fs/promises";
 
 export async function buildWindow(source,plugin,version,iconFile){
   const bundle=join(plugin,"Poly Hub.app"),contents=join(bundle,"Contents");
@@ -16,11 +16,22 @@ export async function buildWindow(source,plugin,version,iconFile){
   const html=`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; img-src data:">
     <meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Poly Hub</title>
-    <style>${css}
-    [data-action=open-file]{display:none!important}</style></head>
+    <style data-poly>${css}</style></head>
     <body><div id="app"></div><script>${js}</script></body></html>`;
   await writeFile(join(plugin,"ui/dist/native.html"),html);
-  const plist={CFBundleName:"Poly Hub",CFBundleDisplayName:"Poly Hub",CFBundleExecutable:"PolyHub",CFBundlePackageType:"APPL",
+  // UI payloads are interchangeable only when the local transport, worker
+  // code, native adapter, and bootstrap protocol have identical bytes.
+  const sha=b=>createHash("sha256").update(b).digest("hex");
+  const host=["NativeRelease.swift","Window.swift","WebKitHost.ts","app.mjs"];
+  const runtimeFiles=[];
+  for (const name of host) runtimeFiles.push([name,sha(await readFile(join(source,"codex",name)))]);
+  for (const name of ["bin/agent-hub",".mcp.json",...(await readdir(join(plugin,"server")))
+      .filter(n=>n!=="__pycache__"&&n!==".DS_Store").sort().map(n=>"server/"+n)]) {
+    runtimeFiles.push([name,sha(await readFile(join(plugin,name)))]);
+  }
+  const runtime=sha(JSON.stringify(runtimeFiles));
+  await writeFile(join(plugin,"ui/dist/native-release.json"),JSON.stringify({format:1,version,sha256:sha(html),runtime})+"\n");
+  const plist={PolyRuntime:runtime,CFBundleName:"Poly Hub",CFBundleDisplayName:"Poly Hub",CFBundleExecutable:"PolyHub",CFBundlePackageType:"APPL",
     CFBundleIdentifier:"io.github.mumufuyun.polyhub",CFBundleIconFile:"PolyHub.icns",CFBundleShortVersionString:version,
     CFBundleVersion:version,NSHighResolutionCapable:true,LSMinimumSystemVersion:"14.0"};
   const tmp=await mkdtemp(join(tmpdir(),"poly-build-"));
@@ -39,7 +50,9 @@ export async function buildWindow(source,plugin,version,iconFile){
     const manifest=join(tmp,"Info.json");
     await writeFile(manifest,JSON.stringify(plist));
     run("/usr/bin/plutil",["-convert","xml1","-o",join(contents,"Info.plist"),manifest]);
-    run("/usr/bin/swiftc",["-swift-version","5","-O",join(source,"codex/Window.swift"),"-o",executable]);
+    const main=join(tmp,"main.swift");
+    await copyFile(join(source,"codex/Window.swift"),main);
+    run("/usr/bin/swiftc",["-swift-version","5","-O",main,join(source,"codex/NativeRelease.swift"),"-o",executable]);
     run("/usr/bin/codesign",["--force","--sign","-","--timestamp=none",bundle]);
     run("/usr/bin/codesign",["--verify","--strict",bundle]);
   }finally{await rm(tmp,{recursive:true,force:true})}

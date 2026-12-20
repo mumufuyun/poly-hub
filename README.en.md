@@ -2,9 +2,13 @@
 
 Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions together by project. Switch the assistant for the next turn, or use `@` to delegate steps while keeping the original assistant in charge of the conversation.
 
-[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [Download offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v1.6.3/Poly-Hub-Preview-1.6.3.zip) · [MIT](LICENSE)
+[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [1.6.3 offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v1.6.3/Poly-Hub-Preview-1.6.3.zip) · [MIT](LICENSE)
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
+
+## 2.5.1
+
+The sidebar groups main and independent native sessions by project. Expand a main conversation to see its linked sessions. Edit or withdraw queued messages while a session is busy.
 
 ## Try it
 
@@ -35,11 +39,17 @@ Choose a lead assistant and try this message.
 
 > Define acceptance criteria. Ask @Codex to implement the directory picker, then ask a second @Codex to verify it against the criteria. Summarize the changes and list unresolved issues.
 
-Each mention creates a step. The lead plans and summarizes. Click a result to inspect the corresponding native session. Use the assistant picker to hand off the next turn or **＋ → 并行** to compare independent answers.
+Each mention creates a step. The lead plans and summarizes. Click a result to inspect the corresponding native session. Use the assistant picker to hand off the next turn or **@ → 手动编排 → 并行** to compare independent answers.
+
+## Opening files
+
+Select a file in a conversation. Codex desktop chooses the viewer when it advertises local file opening. Antigravity uses its file pane. A cancelled or unconfirmed request never triggers a second launch.
+
+DeepSeek Harness global panels have no bound conversation, so Poly Hub shows its own preview beside the chat. Press Esc to close it. The built-in preview reads supported files in the task directory. HTML stays static, Word and PowerPoint show text, and Excel shows cell values. PDF pages require Swift and PDFKit on macOS. Use the external-open button for full fidelity, interactive reports or larger files.
 
 ## Privacy
 
-The hub reads local session indexes and transcripts and stores state and logs on the machine. Your selected CLIs may send prompts, files and shared history to their providers, incur charges or edit files. Native sessions retain their own history. Extra model-based summarization is off by default. Multiple sessions can work in the same directory. Use separate copies when changes could collide.
+The hub reads local session indexes and transcripts and stores state and logs on the machine. Your selected CLIs may send prompts, files and shared history to their providers, incur charges or edit files. Native sessions retain their own history. Permanently deleting a native session also removes it from the corresponding assistant. Back up any records you need first. Extra model-based summarization is off by default. Multiple sessions can work in the same directory. Use separate copies when changes could collide.
 
 This is an independent community project. Please remove private prompts, files, credentials and session identifiers from bug reports.
 

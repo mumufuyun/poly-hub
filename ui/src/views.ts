@@ -3,7 +3,7 @@ import {forkLink} from "./forks";
 import { directoryEditor, modelControls } from "./controls";
 import { brand, engineIcon, html, icon, iconButton } from "./markup";
 import {
-  elapsed, engineIds, engines, promptText, isActive, jobStates, stages,
+  elapsed, engineIds, engines, sessionKinds, promptText, isActive, jobStates, stages,
   shortNames, taxonomy,
   type Dashboard, type Engine, type Job, type JobSummary, type Project, type Session,
 } from "./model";
@@ -52,11 +52,14 @@ export const shell = html`
     <button class="icon-btn" id="session-filters" data-action="filters" aria-label="筛选会话" title="筛选会话" aria-expanded="false" aria-controls="filter-options">${icon("filter",17)}</button>
     </div>
     <div id="filter-options" hidden>
+      <div id="session-kinds" role="toolbar" aria-label="会话类型">
+        ${Object.entries(sessionKinds).map(([id,label])=>html`<button data-action="kind" data-id="${id}" tabindex="${id==="all"?0:-1}" aria-pressed="${String(id==="all")}">${label}</button>`)}
+      </div>
+      <div class="filters"><div id="engines" role="toolbar" aria-label="筛选助手" class="row"></div></div>
       <div class="row">
         <button data-action="active" aria-pressed="true" id="active" title="只看活跃和置顶会话">${icon("check", 12)}仅活跃</button>
         <button data-action="pinned-only" id="pinned-only" aria-pressed="false" hidden>${icon("pin", 14)}只看置顶</button>
       </div>
-      <div class="filters"><div id="engines" role="toolbar" aria-label="筛选助手" class="row"></div></div>
     </div>
     <nav id="tree" aria-label="空间、项目与会话"><p class="empty">正在连接 Poly Hub…</p></nav>
     <footer class="row">
@@ -69,18 +72,20 @@ export const shell = html`
       <div id="maintenance" hidden>
         <button data-action="new-space">${icon("plus",16)}新建空间</button>
         <button type="button" id="at-config"><b>@</b>助手默认模型</button>
+        <button data-action="library" data-ready disabled>${icon("archive",16)}归档与回收站</button>
         <button id="show-records" data-action="history-records" data-ready disabled>${icon("clock",16)}执行记录</button>
         <button data-action="refresh">${icon("refresh",16)}手动刷新</button>
         <button id="poll" data-action="poll" aria-pressed="true">${icon("pulse",16)}自动同步<i aria-hidden="true"></i></button>
         <button data-action="scan">${icon("scan",16)}扫描本地目录</button>
         <button data-action="reset">${icon("refresh",16)}重置默认分类</button>
-        <small id="hub-version">Poly Hub 1.6.3</small>
+        <small id="hub-version">Poly Hub 2.5.1</small>
       </div>
     </footer>
   </aside>
   <main id="main">
     <button type="button" id="toggle" class="icon-btn rail-switch" data-action="sidebar" aria-controls="sidebar" aria-expanded="false" aria-label="展开会话栏" title="展开会话栏" hidden>${icon("side", 21)}</button>
     <div id="notice" role="status"></div>
+    <div id="pending-native" hidden aria-live="polite"></div>
     <section id="new-task" aria-label="新会话">
       <form class="welcome" id="new-form">
         <div class="composer new-box">
@@ -104,7 +109,7 @@ export const shell = html`
             <div id="single-target" class="row">${engineSelect("new-engine")}${modelControls()}</div>
             <div class="row buttons">
               <button type="button" id="ask-new" class="icon-btn" aria-label="@ 助手参与编排" title="@ 助手参与编排" aria-expanded="false">@</button>
-              <button type="button" data-action="mode" data-id="flow" aria-pressed="false" aria-controls="workflow" title="编排" aria-label="编排">${icon("tasks",16)}<span>编排</span></button>
+              <button type="button" data-action="mode" data-id="flow" aria-pressed="false" aria-controls="workflow" title="退出手动编排" aria-label="退出手动编排" hidden>${icon("close",14)}<span>退出编排</span></button>
               <details id="compose-extra"><summary aria-label="更多操作" title="更多操作">${icon("dots",16)}</summary>
                 <button type="submit" value="save" data-ready disabled>${icon("save", 15)}存为待办</button>
               </details>
@@ -125,14 +130,23 @@ export const shell = html`
       </form>
     </section>
     <section id="conversation" aria-label="会话" hidden>
+      <div id="canvas-context" class="canvas-context" hidden role="status" aria-live="polite">
+        <div class="canvas-context-copy">
+          <span id="canvas-context-kind"></span>
+          <span id="canvas-context-project" class="canvas-context-project" hidden></span>
+          <span id="canvas-context-state" class="canvas-context-state"></span>
+          <span id="canvas-context-detail" class="canvas-context-detail"></span>
+        </div>
+        <button type="button" id="canvas-context-back" data-action="back-poly" hidden>返回主会话</button>
+      </div>
       <div id="detail-error" role="status"></div>
       <div id="stream" tabindex="0">
         <div class="column">
           <button id="older-turns" data-action="older-turns" aria-controls="transcript" hidden>${icon("up",14)}<span id="older-label">更早的消息</span></button>
           <p id="turn-limit" hidden>仅显示近期消息，更多内容请在原助手查看</p>
-          <div id="transcript"></div>
+          <div id="transcript"></div><div id="room-decisions" aria-live="polite"></div>
           <div id="fork-links"></div>
-          <div id="run-status" class="row"></div>
+          <div class="native-progress"><div id="run-status" class="row"></div><div id="native-turn" class="turn-actions" hidden></div></div>
           <details id="log-block" hidden><summary>${icon("log")}原始日志</summary><pre id="log"></pre></details>
           <div id="result"></div>
           <details id="history" hidden><summary>${icon("clock")}<span id="history-label">失败记录</span></summary><div id="runs"></div></details>
@@ -140,10 +154,12 @@ export const shell = html`
           <div id="call-result" aria-live="polite"></div>
         </div>
       </div>
-      <div class="jump-slot"><button id="jump-latest" data-action="jump-latest" aria-controls="stream" hidden>回到最新${icon("down",14)}</button></div>
+      <div class="jump-slot"><button data-action="jump-request" id="jump-request" hidden>待处理</button><button id="jump-latest" data-action="jump-latest" aria-controls="stream" hidden>回到最新${icon("down",14)}</button></div>
       <section id="session-route" class="column" aria-label="编排进度与关联会话" hidden></section>
+      <section id="turn-queue" class="column" aria-label="待发消息" aria-live="polite" hidden></section>
       <div class="reply">
         <form id="continue-form" class="composer column">
+          <div id="turn-destination" role="status" hidden></div>
           <div class="at-chips" hidden></div>
           <textarea rows="1" name="prompt" placeholder="输入追问或下一步指令…" aria-label="执行指令" required></textarea>
           <div class="row reply-bar">
@@ -155,8 +171,13 @@ export const shell = html`
                   ${engineIds.map(e=>html`<button type="button" data-engine="${e}" aria-pressed="false">
                     ${engineIcon(e,17)}${engines[e]}${icon("check",15)}</button>`)}
                 </div>
+                <button type="button" id="run-separately" data-action="turn-new" aria-pressed="false" hidden>
+                  ${icon("branch",17)}另开会话执行${icon("check",15)}
+                </button>
                 <div id="route-tools" hidden>
-                  <label>目标会话<select id="reply-target" name="target_session_id" aria-label="目标会话"></select></label>
+                  <label id="reply-target-field" hidden><span id="reply-target-label">原生会话</span>
+                    <span class="picker native-picker"><select id="reply-target" name="target_session_id" aria-labelledby="reply-target-label"></select>${icon("down",13)}</span>
+                  </label>
                   <label class="check-option"><input type="checkbox" id="share-context" checked>带入共享上下文</label>
                   <div id="shared-preview"></div>
                 </div>
@@ -165,11 +186,13 @@ export const shell = html`
             ${modelControls()}
             <div class="reply-actions row">
               <button type="button" id="ask-once" title="@ 助手参与编排" aria-label="@ 助手参与编排" aria-expanded="false">@</button>
-              <button type="button" class="icon-btn" id="collaborate" hidden title="编排、并行与记忆" aria-label="会话协作" aria-haspopup="dialog">${icon("plus",17)}</button>
               <button type="button" id="back-poly" data-action="back-poly" hidden>返回主会话</button>
               <button type="button" id="more-session" class="icon-btn" data-action="more-session" aria-controls="session-options"
                 aria-expanded="false" aria-label="会话操作" title="会话操作" hidden>${icon("dots",17)}</button>
-              <button type="button" class="danger" id="stop" data-action="stop" aria-label="停止" title="停止" hidden>${icon("stop", 12)}</button>
+              <details id="turn-options" hidden>
+                <summary title="发送方式" aria-label="发送方式">${icon("down",15)}</summary>
+                <div id="turn-options-list"></div>
+              </details>
               <button type="submit" value="run" class="primary" id="send"></button>
             </div>
           </div>
@@ -179,11 +202,21 @@ export const shell = html`
   </main>
   <div id="session-options" role="group" aria-label="会话操作" hidden>
     <div id="assignment">${projectSelect("assign", "所属空间或项目")}</div>
-    <button data-action="pin" id="pin-session">${icon("pin")}<span>置顶</span></button>
+    <button data-action="room-attach" id="room-attach" hidden>${icon("layers")}接入主会话</button><button data-action="pin" id="pin-session">${icon("pin")}<span>置顶</span></button>
     <button data-action="rename" id="rename-session">${icon("edit")}重命名</button>
-    <button data-action="inject" hidden>${icon("sessions")}注入当前对话</button>
+    <button data-action="session-memory" aria-haspopup="dialog" hidden>${icon("save")}长期记忆</button>
+    <button data-action="session-records" aria-haspopup="dialog" hidden>${icon("clock")}协作记录</button>
+    <button data-action="archive-session" id="archive-session">${icon("archive")}归档会话</button>
+    <button data-action="trash-session" id="trash-session">${icon("trash")}删除会话</button>
     <button id="quick-new" data-action="new-task" hidden>${icon("plus")}新会话</button>
   </div>
+  <dialog id="queue-edit" aria-labelledby="queue-title">
+    <form method="dialog">
+      <h2 id="queue-title">编辑待发消息</h2>
+      <textarea rows="5" aria-label="修改指令" autofocus required></textarea>
+      <footer><button value="cancel" formnovalidate>取消</button><button class="primary" value="ok">保存</button></footer>
+    </form>
+  </dialog>
   <dialog id="drawer" aria-labelledby="drawer-title">
     <header class="drawer-top row"><h2 id="drawer-title"></h2><span id="drawer-scope" class="clip"></span>
       <nav id="record-jump" aria-label="切换记录页"></nav>
@@ -207,7 +240,15 @@ export const shell = html`
     <section id="trace" hidden></section>
     <section id="documents" hidden></section>
   </dialog>
+  <dialog id="session-library" aria-label="归档与回收站">
+    <header class="row"><button data-tab="archived" aria-pressed="true">已归档<span></span></button>
+      <button data-tab="trash" aria-pressed="false">回收站<span></span></button>
+      <button id="library-close" class="icon-btn" aria-label="关闭">${icon("close")}</button></header>
+    <input type="search" id="library-search" placeholder="搜索会话、项目或助手" aria-label="搜索归档与回收站">
+    <div id="library-rows" aria-live="polite"></div>
+  </dialog>
   <dialog id="modal" aria-labelledby="modal-title"></dialog>
+  <dialog id="native-decision" aria-labelledby="native-question"></dialog>
   <dialog id="confirm" aria-labelledby="confirm-title"></dialog>
   <div id="mention-list" role="group" aria-label="选择协作助手" hidden></div>
   <dialog id="at-prefs" aria-labelledby="at-title"></dialog>

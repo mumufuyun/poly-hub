@@ -42,10 +42,19 @@ def frame(db,p,room,detail):
         if room['version']!=p.get('version'):raise ValueError('主会话已更新，请刷新重试')
         seq=int(anchor.split(':')[1]) if anchor.startswith('p:') else 2**63-1
         rows=db.execute("""SELECT seq,prompt,reply,engine,status FROM poly_events
-          WHERE root=? AND seq<=? AND coalesce(job,'')<>? ORDER BY seq DESC LIMIT 200""",(p['root'],seq,p.get('exclude','-'))).fetchall()
+          WHERE root=? AND seq<=? AND coalesce(job,'')<>?
+          AND seq NOT IN (SELECT seq FROM poly_excluded WHERE root=poly_events.root) ORDER BY seq DESC LIMIT 200""",(p['root'],seq,p.get('exclude','-'))).fetchall()
         for r in reversed(rows):
+            # Unfinished turns belong to independent work, not to another
+            # task's launch context. An explicit anchor can still branch.
+            if not anchor and r['status']!='done':continue
             for side,role,body in [('q','user',r['prompt']),('a',r['engine'],r['reply'])]:
                 if body and (side=='q' or r['status']=='done'):
+                    if side=='q' and r['status']=='done' and not anchor:
+                        extra=[x[0] for x in db.execute('''SELECT s.prompt FROM steer_receipts s
+                            JOIN poly_events e ON e.job=s.job_id WHERE e.seq=? AND s.status='accepted'
+                            ORDER BY s.rowid''',(r['seq'],))]
+                        if extra:body+='\n用户在执行中补充：'+encode(extra)
                     out.append((f"p:{r['seq']}:{side}",role,body))
     else:
         if not p.get('revision') or p['revision']!=detail['revision']:
@@ -119,6 +128,76 @@ def notes(db,p,detail=None):
     return dict(ok=True,notes=[dict(r) for r in rows],history=history)
 
 
+def execution_links(db):
+    """Only fresh workers have a presentation parent. Never enlist one in shared memory."""
+    links = {}
+    ambiguous = set()
+    for row in db.execute("""
+        SELECT r.root,r.project,r.kind,p.role,p.position,j.engine,j.resolved_session_id sid,
+               j.status,substr(j.created_at,12,5) AS clock,
+               CASE WHEN p.role='delegate' AND p.position>0 AND json_valid(r.context)
+               THEN substr(json_extract(r.context,'$.steps['||(p.position-1)||'].task'),1,90) ELSE '' END AS task_label
+          FROM studio_runs r JOIN studio_parts p ON p.run=r.id JOIN jobs j ON j.id=p.job
+         WHERE ((r.kind='mention' AND p.role='delegate')
+             OR (r.kind='parallel' AND p.role IN ('answer','summary')))
+           AND j.session_id='' AND j.resolved_session_id!=''
+         UNION ALL
+        SELECT r.root,r.project,r.kind,'step',j.step_index,j.engine,j.resolved_session_id, j.status,substr(j.created_at,12,5),''
+          FROM studio_runs r JOIN jobs j ON j.task_id=r.task
+         WHERE r.kind='flow' AND r.task!='' AND j.step_index>=0
+           AND j.session_id='' AND j.resolved_session_id!=''"""):
+        key = row["engine"]+":"+row["sid"]
+        if key == row["root"] or (key in links and links[key]["root"] != row["root"]):
+            ambiguous.add(key)
+        links[key] = row
+    if not links:
+        return links
+    ambiguous.update(r[0] for r in db.execute("SELECT root FROM poly_rooms UNION SELECT native FROM poly_members"))
+    return {key:v for key,v in links.items() if key not in ambiguous}
+
+
+def group_executions(items, overrides):
+    """Group after virtual rooms exist, before counts, project filters and pagination."""
+    by_key = {s["key"]:s for s in items}
+    grouped = set()
+    for s in items:
+        key = s.get("execution_root")
+        if not key:
+            continue
+        root = by_key.get(key)
+        if not root:
+            # A missing native index must not make accessible work disappear.
+            if overrides.get(key,{}).get("hidden"):
+                grouped.add(s["key"])
+            continue
+        if root.get("execution_root") or key == s["key"]:
+            continue
+        grouped.add(s["key"])
+        # A verified job ID identifies the display parent even while transcript
+        # import is delayed. This grants no membership or resumption authority.
+        if root.get("poly") and not any(m["key"]==s["key"] for m in root["poly"]["members"]):
+            root.setdefault("native_steps",[]).append(dict(key=s["key"],engine=s["engine"],
+                label=s.get("execution_label") or s.get("title","").partition(" · ")[-1] or "协作步骤",
+                step=True,viewOnly=True,last=-1,ack=0,failed=s.get("execution_status")=="failed",
+                clock=s.get("execution_clock","")))
+        engines = root.setdefault("execution_engines",[])
+        if s["engine"] not in engines:
+            engines.append(s["engine"])
+        if s.get("is_active"):
+            root["is_active"] = True
+        if s.get("live_state") == "running":
+            busy=root.setdefault("busy_natives",[])
+            if s["key"] not in busy:busy.append(s["key"])
+            root.update(live_state="running",live_detail="协作中",is_active=True)
+        if s.get("updated_epoch",0) > root.get("updated_epoch",0):
+            root.update(updated=s.get("updated",""),updated_epoch=s["updated_epoch"])
+    # A deliberate branch from a worker remains visible with its topic.
+    for s in items:
+        if s.get("fork_parent") in grouped:
+            s["fork_parent"]=by_key[s["fork_parent"]]["execution_root"]
+    return [s for s in items if s["key"] not in grouped]
+
+
 def overview(db,key,project,limit=5):
     rows=db.execute("""SELECT r.id,r.kind,r.prompt,r.created,r.task,r.mode,t.status AS stage,
             t.result_summary,t.job_id,t.active_step
@@ -159,6 +238,9 @@ def add_job(db,directory,run,pos,role,choice,folder,selected=(),worker=None):
         VALUES(?,?,?,?,?,?,?,?,?,?)""",(jid,run['project'],choice['engine'],folder,
         ('汇总 · ' if role=='summary' else '')+run['prompt'],choice.get('model',''),choice.get('reasoning_effort',''),
         str(path),hs.now_iso(),worker))
+    if run["mode"]=="shared" and run["kind"]!="branch":
+        extras=poly.inherited_dirs(db,run["root"],run["project"],folder)
+        db.execute("UPDATE jobs SET extra_dirs_json=? WHERE id=?",(encode(extras),jid))
     db.execute('INSERT INTO studio_parts(job,run,position,role,selected) VALUES(?,?,?,?,?)',
                (jid,run['id'],pos,role,encode(selected)))
     return jid
@@ -193,6 +275,7 @@ def start(api,db,directory,p,origin,room,detail):
         raise ValueError('此请求已提交，请核对进度')
     group,places,manifest=workspaces.prepare(hs.get_paths(directory)['root'],origin,p['mode'],len(choices))
     def attach(task=None):
+        hs.assert_visible(db,p["root"])
         latest=poly.room(db,p['root']) if room else None
         if room and (not latest or latest['version']!=room['version'] or latest['project']!=p['project_id']):
             raise ValueError('会话已更新，请刷新')
@@ -201,7 +284,7 @@ def start(api,db,directory,p,origin,room,detail):
     try:
         if kind=='flow':
             result=workflow.create(db,directory,dict(project_id=p['project_id'],prompt=p['prompt'],
-                steps=steps,cwd=places[0],run_immediately=True),api.launch,attach=attach)
+                steps=steps,cwd=places[0],extra_dirs=poly.inherited_dirs(db,p["root"],p["project_id"],places[0]) if p["mode"]=="shared" else [],run_immediately=True),api.launch,attach=attach)
             return dict(ok=True,id=run,task=result['task']['id'])
         with db:
             db.execute('BEGIN IMMEDIATE')
@@ -256,13 +339,20 @@ def advance(db,jid,directory):
     return result
 
 
+def scope_mode(db,job):
+    row=db.execute("""SELECT r.mode FROM studio_runs r JOIN studio_parts p ON p.run=r.id WHERE p.job=?
+                    UNION ALL SELECT mode FROM studio_runs WHERE task=? AND task!='' LIMIT 1""",
+                   (job["id"],job["task_id"])).fetchone()
+    return row[0] if row else "shared"
+
+
 def prepare_prompt(db,job,text):
     part=db.execute("""SELECT r.*,p.role AS part_role,p.selected FROM studio_parts p
         JOIN studio_runs r ON p.run=r.id WHERE p.job=?""",(job['id'],)).fetchone()
     run=part or (db.execute("SELECT * FROM studio_runs WHERE task=?",(job['task_id'],)).fetchone() if job['task_id'] else None)
     if run and run['kind']=='mention' and run['part_role']!='lead':return text
     if run and run['kind']!='mention':
-        payload=json.loads(run['context'])
+        payload={k:v for k,v in json.loads(run['context']).items() if v}
         if run['mode']!='shared':
             payload['工作范围']='仅使用当前独立工作目录，不要访问原目录、其他分支或修改外部文件。'
         if part and part['part_role']=='summary':
@@ -274,16 +364,29 @@ def prepare_prompt(db,job,text):
                 evidence.append([item['engine'],workflow.compact(item['output'],4500)])
             payload['独立结果']=evidence
             text='汇总所选助手的结果，列出共识、分歧与依据，标注未验证项。仅总结，不修改文件。原问题如下。\n'+run['prompt']
-        return poly_context.wrap(encode(payload),text)
-    e=db.execute('SELECT root,until_seq FROM poly_events WHERE job=?',(job['id'],)).fetchone()
-    if e and not e['until_seq']:return text
-    root=e['root'] if e else job['engine']+':'+job['session_id'] if job['session_id'] else ''
-    notes=memory(db,root,job['project_id']) if root and not job['task_id'] else []
-    if notes:
-        block=encode({'用户维护的有效记忆，优先于旧讨论，本轮新指令优先':notes})
-        if text.startswith(poly_context.PREFIX):return text.replace(poly_context.BOUNDARY,'\n'+block+poly_context.BOUNDARY,1)
-        return poly_context.wrap(block,text)
-    return text
+        return poly_context.wrap(encode(payload),text) if payload else text
+    e=db.execute('SELECT root,kind,until_seq,native FROM poly_events WHERE job=?',(job['id'],)).fetchone()
+    # Saved notes belong to the shared conversation, never a direct Harness turn.
+    if not e or e['kind']=='native' or not e['until_seq']:return text
+    if job["task_id"] or (job["engine"]=="agy" and job["prompt"].startswith("/") and not part):return text
+    # Note ids are immutable. Count a delivery only after the correct native
+    # thread returned successfully. An opt-out, failure or question cannot
+    # consume a new version. Store ids, never a second copy of the contents.
+    current=active_notes(db,e["root"],job["project_id"])
+    frozen=db.execute("SELECT notes FROM poly_turn_context WHERE job=?",(job["id"],)).fetchone()
+    if frozen:
+        allowed=set(json.loads(frozen[0]))
+        current=[n for n in current if n["id"] in allowed]
+    version=encode([n["id"] for n in current])
+    last=db.execute("""SELECT r.version FROM poly_events h JOIN poly_note_receipts r ON r.job=h.job
+        WHERE h.root=? AND h.native=? AND h.status='done' AND h.native!=''
+        ORDER BY h.seq DESC LIMIT 1""",(e["root"],e["native"])).fetchone()
+    if (not current and not last) or (last and last[0]==version):return text
+    notes=[{"类型":n["category"],"内容":n["content"]} for n in current]
+    block=encode({"最新有效记忆（取代旧版，以本轮指令为准）":notes}) if notes else "此前共享的保存记忆已全部停用。"
+    with db:
+        db.execute("INSERT OR REPLACE INTO poly_note_receipts VALUES(?,?)",(job["id"],version))
+    return poly_context.add_material(block,text)
 
 
 def report(db,run):
@@ -329,6 +432,7 @@ def handle(api,db,directory,p):
         if run['kind']!='parallel':raise ValueError('仅并行结果可以汇总')
         with db:
             db.execute('BEGIN IMMEDIATE')
+            hs.assert_visible(db,run["root"])
             jid=combine(db,directory,run,p.get('summary'),p.get('selected',[]))
         folder=db.execute('SELECT cwd FROM jobs WHERE id=?',(jid,)).fetchone()[0]
         api.launch(db,directory,jid,folder)

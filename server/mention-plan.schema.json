@@ -1,19 +1,47 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["steps"],
+  "required": [
+    "steps"
+  ],
   "properties": {
     "steps": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "task", "after", "access"],
+        "required": [
+          "id",
+          "task",
+          "after",
+          "access",
+          "session"
+        ],
         "properties": {
-          "id": {"type": "integer"},
-          "task": {"type": "string"},
-          "after": {"type": "array", "items": {"type": "integer"}},
-          "access": {"type": "string", "enum": ["context", "read", "edit"]}
+          "id": {
+            "type": "integer"
+          },
+          "task": {
+            "type": "string"
+          },
+          "after": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "access": {
+            "type": "string",
+            "enum": [
+              "context",
+              "read",
+              "edit",
+              "native"
+            ]
+          },
+          "session": {
+            "type": "integer"
+          }
         }
       }
     }

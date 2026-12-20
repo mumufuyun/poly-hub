@@ -1,6 +1,6 @@
 {
   "name":"@local/poly-hub",
-  "version":"1.6.3",
+  "version":"2.5.1",
   "description":"在 DeepSeek Harness 中管理本机项目、会话与多助手协作。",
   "private":true,
   "license":"MIT",

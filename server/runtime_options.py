@@ -14,6 +14,7 @@ LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "
 
 
 def codex_catalog():
+    visible = {}
     for name in ("models_cache.json", "models_cache.codex_work_desktop.json"):
         try:
             rows = json.loads((ar.CODEX_STATE_DB.parent / name).read_text())["models"]
@@ -27,10 +28,10 @@ def codex_catalog():
                     default = ar.CODEX_DEFAULT_REASONING_EFFORT
                 models.append(dict(id=row["slug"], name=row.get("display_name") or row["slug"],
                                    levels=levels, default=default if default in levels else next(iter(levels), "")))
-            if models:
-                return dict(models=models, default=ar.CODEX_DEFAULT_MODEL)
+            for model in models:visible.setdefault(model["id"],model)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
+    if visible:return dict(models=list(visible.values()))
     return dict(models=[], note="未读到 Codex 模型列表，将使用默认配置")
 
 
@@ -65,7 +66,7 @@ def parse_agy(text):
     groups = {}
     for line in text.splitlines():
         match = re.fullmatch(r"([a-zA-Z0-9][\w./:-]*)\s+(.+)", line.strip())
-        if not match or "-" not in match[1]:
+        if not match:
             continue
         model, name = match.groups()
         base, _, level = model.rpartition("-")
@@ -122,14 +123,24 @@ def catalog(engine, directory, refresh=False):
 def validate(engine, directory, model, effort):
     if not model and not effort:
         return
-    for item in catalog(engine, directory)["models"]:
-        variants = item.get("variants")
-        if variants and model in variants.values():
-            if not effort or variants.get(effort) == model:
-                return
-        elif not variants and item["id"] == model and (not effort or effort in item["levels"]):
-            return
-    raise ValueError("当前引擎不支持所选模型或推理强度，请重新选择。")
+    if engine=="deepseek" or engine=="kimi" and effort:
+        raise ValueError("本次命令行没有对应模型或推理强度选项，请使用原生默认")
+    if not re.fullmatch(r"[\w./:@+~-]{1,200}",model or "") or model.startswith("-"):
+        raise ValueError("模型标识无效")
+    if effort and effort not in LEVELS:raise ValueError("推理强度标识无效")
+    def matches(items):
+        for item in items:
+            variants=item.get("variants",{})
+            if model in variants.values():
+                return not effort or variants.get(effort)==model
+            if not variants and item["id"]==model:
+                return not effort or effort in item["levels"] or engine=="agy" and effort in ("none","low","medium","high","xhigh","max")
+        return False
+    if matches(catalog(engine,directory)["models"]):return
+    if engine=="agy" and matches(catalog(engine,directory,True)["models"]):return
+    # CLI remains authoritative for configured models not in a cached picker.
+    if engine=="codex" and not effort:return
+    raise ValueError("未在本机模型列表核对到此组合，请刷新或沿用原生默认。")
 
 
 def folders(values, *, check=True):

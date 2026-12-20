@@ -22,6 +22,9 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
     var pending:[Int:Reply]=[:]
     var writes=Set<Int>()
     let root = Bundle.main.bundleURL.deletingLastPathComponent()
+    let releases=NativeReleases(home:FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath(),
+        runtime:Bundle.main.object(forInfoDictionaryKey:"PolyRuntime") as? String ?? "",
+        initial:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")
     var closed=false, uiLoaded=false, uncertain=false, retrying=false
     var attempt=0, ticket=0, sequence=0
     let delays:[Double]=[0.5,2,6]
@@ -88,6 +91,7 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         guard !uiLoaded, !closed else{return}
         guard let html=try? String(contentsOf:root.appendingPathComponent("ui/dist/native.html"),encoding:.utf8)
         else {show("找不到本机界面文件，请检查插件安装。");return}
+        releases.didLoad(html)
         uiLoaded=true
         view.loadHTMLString(html,baseURL:nil)
     }
@@ -190,7 +194,11 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         serialId+=1
         let id=serialId
         pending[id]=completion
-        if method=="tools/call",let name=params["name"] as? String,!readOnly.contains(name){writes.insert(id)}
+        if method=="tools/call",let name=params["name"] as? String,!readOnly.contains(name) {
+            let target=(params["arguments"] as? [String:Any])?["target"] as? String ?? ""
+            let preview=name=="app_open_reference" && (target.hasPrefix("poly-hub:preview/") || target.hasPrefix("poly-hub:resolve/"))
+            if !preview {writes.insert(id)}
+        }
         write(["id":id,"jsonrpc":"2.0","method":method,"params":params],channel)
         DispatchQueue.main.asyncAfter(deadline:.now()+(method=="initialize" ? 12:65)){[weak self] in
             guard let s=self,let reply=s.pending.removeValue(forKey:id) else{return}
@@ -203,6 +211,15 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
             let request=message.body as? [String:Any],let name=request["name"] as? String,
             let args=request["arguments"] as? [String:Any] else {replyHandler(nil,"无效的调用");return}
         switch name{
+        case "native_probe":
+            guard let current=args["current"] as? String else{replyHandler(nil,"缺少界面版本");return}
+            if !writes.isEmpty || uncertain || link?.ready != true {replyHandler(NSNull(),nil);return}
+            if let build=releases.probe(current) {replyHandler(build,nil)}
+            else {replyHandler(NSNull(),nil)}
+        case "native_stage":
+            guard writes.isEmpty,!uncertain,link?.ready==true,let current=args["current"] as? String,
+                  let digest=args["sha256"] as? String else{replyHandler(nil,"请稍后再试");return}
+            releases.stage(current,digest,in:view,reply:replyHandler)
         case "native_start":
             var info=status()
             info["launch"]=Self.launch(CommandLine.arguments)
@@ -220,7 +237,10 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         }
     }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void){
-        decisionHandler(action.request.url?.absoluteString=="about:blank" && action.navigationType == .other ? .allow : .cancel)
+        // The only child document is a sandboxed static HTML preview.
+        let url=action.request.url?.absoluteString
+        let embedded=action.targetFrame?.isMainFrame == false && url=="about:srcdoc"
+        decisionHandler((url=="about:blank" || embedded) && action.navigationType == .other ? .allow : .cancel)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{return true}
     func applicationWillTerminate(_ n:Notification){

@@ -29,11 +29,17 @@ try{
     return reply.structuredContent;
   }
   const page=await rpc({op:'page'});
-  assert.ok(page.html.includes("1.6.3"));
+  assert.ok(page.html.includes("2.5.1"));
   assert.ok(page.html.includes('id="collapse-sidebar"')&&page.html.includes('id="toggle"'));
-  const {readFile}=await import("node:fs/promises");
+  const {readFile,writeFile}=await import("node:fs/promises");
   assert.ok(page.html===await readFile(new URL("../poly-hub/runtime/ui/dist/app.html",import.meta.url),"utf8"));
   console.log("PASS exact UI and both sidebar controls",Buffer.byteLength(page.html));
+  const cwd=join(temp,"preview");
+  await mkdir(cwd);
+  await writeFile(join(cwd,"笔记 1.md"),"# 预览\n示例");
+  const doc=await call("app_open_reference",{target:"poly-hub:preview/1/笔记%201.md",cwd});
+  assert.equal(doc.mode,"panel");assert.equal(doc.kind,"markdown");assert.equal(doc.data,"# 预览\n示例");
+  console.log("PASS DeepSeek global page, workspace preview through packaged RPC and MCP");
   const d=await call('app_get_dashboard',{project_id:'all',limit:1});
   assert.equal(d.sidebarRelease,undefined);
   const db=join(temp,'.gemini/antigravity/plugin_data/agent-hub/agent_hub.sqlite3');

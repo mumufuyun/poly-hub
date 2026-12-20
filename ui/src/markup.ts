@@ -27,6 +27,7 @@ export function paint(id: string, content: Fragment, mutable=false) {
 }
 
 const paths = {
+  external: "M14 4h6v6m0-6L10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5",
   layers: "m12 3 10 5-10 5L2 8l10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5",
   plus: "M12 5v14M5 12h14",
   down: "m6 9 6 6 6-6",
@@ -55,6 +56,7 @@ const paths = {
   up: "M12 20V4m-7 7 7-7 7 7",
   save: "M5 5q0-2 2-2h10q2 0 2 2v16l-7-4.5L5 21Z",
   terminal: "m4 6 6 6-6 6m8 0h8",
+  archive: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
   trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2",
   branch: "M6 3v10q0 4 4 4h9m-4-4 4 4-4 4",

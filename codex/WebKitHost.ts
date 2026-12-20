@@ -41,10 +41,24 @@ export class App {
     this.place();
     if(changed)window.dispatchEvent(new CustomEvent("polyhub-service",{detail:link.online}));
   };
+  // This adapter outlives the mounted view. Rebind to the current root
+  // without adding another transport or a second set of service listeners.
+  private observer=new MutationObserver(this.place);
+  bindView(){
+    this.observer.disconnect();
+    for(const el of document.querySelectorAll("dialog,#main"))
+      this.observer.observe(el,{childList:true,attributes:true,attributeFilter:["open","inert"]});
+    this.place();
+  }
+  nativeProbe(current:string){
+    return webkit.messageHandlers.hub.postMessage({name:"native_probe",arguments:{current}});
+  }
+  nativeStage(current:string,sha256:string){
+    return webkit.messageHandlers.hub.postMessage({name:"native_stage",arguments:{current,sha256}});
+  }
   async connect(){
     const dark=matchMedia("(prefers-color-scheme: dark)");
     dark.addEventListener("change", e=>this.onhostcontextchanged?.({theme:e.matches?"dark":"light"}));
-    document.querySelectorAll<HTMLElement>('[data-action="open-file"]').forEach(b=>b.hidden=true);
     document.documentElement.dataset.native="true";
     this.status.id="native-link";
     this.status.hidden=true;
@@ -57,9 +71,7 @@ export class App {
       catch{this.label.textContent="连接请求未完成，请重试"}
       finally{this.action.disabled=false}
     });
-    const observer=new MutationObserver(this.place);
-    for(const el of document.querySelectorAll("dialog,#main"))
-      observer.observe(el,{childList:true,attributes:true,attributeFilter:["open","inert"]});
+    this.bindView();
     window.addEventListener("polyhub-link",e=>this.update((e as CustomEvent<Link>).detail));
     const link=await this.local("native_start");
     this.update(link);
@@ -72,5 +84,4 @@ export class App {
     return webkit.messageHandlers.hub.postMessage(req);
   }
   async request(){return {isError:true}}
-  async updateModelContext(){return {isError:true}}
 }

@@ -41,14 +41,16 @@ export function installedSidebar(root,original){
     if(name!=="agent-hub"||!newer(version,active.release.version))return;
     // The updater publishes the verified cache directory atomically, last.
     const dir=path.join(cache,version);
-    if(!(await local(path.join(dir,".codex-plugin/plugin.json"))).equals(manifest))return;
+    if(!((await local(path.join(dir,".codex-plugin/plugin.json"))).equals(manifest)))return;
     const [a,b]=await Promise.all([digest(market),digest(dir)]);
-    if(a!==b || !(await local(file)).equals(manifest))return;
+    if(a!==b || !((await local(file)).equals(manifest)))return;
     const url=pathToFileURL(path.join(dir,"server/index.mjs"));
     url.searchParams.set("polyEmbedded","1");
     const {sidebarApi:next}=await import(url.href);
-    if(next?.release?.version!==version || next.release.format!==original.release.format ||
-       next.contract()!==original.contract())return;
+    // The retained connection keeps its original tool schema.  The updater
+    // swaps the verified page and dashboard bridge independently, so a new
+    // release may add optional tools without forcing a client restart.
+    if(next?.release?.version!==version || next.release.format!==original.release.format)return;
     active=next;
   }
   return {

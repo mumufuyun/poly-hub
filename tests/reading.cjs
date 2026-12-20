@@ -217,6 +217,13 @@ assert.ok(many[3].render().value.includes("最近 30 次"));
 assert.equal(many[1].render().value.includes("30 次工具调用"),false);
 assert.equal(transcript({turns:[{role:"user",text:raw}]},undefined,{prompt:wrapped}).length,1);
 console.log("PASS ordered multiple answers, bounded tool history and exact shared prompt boundaries");
+const traced=transcript({turns:[{role:"user",text:"执行任务"},{role:"assistant",text:"已完成",phase:"final_answer"}],
+  trace:[{kind:"tool_call",name:"exec",input:"pwd"},{kind:"tool_result",name:"exec",output:"/tmp/project",status:"completed"},
+    {kind:"permission",text:"需要用户授权",status:"pending"}],trace_page:{more:false,limited:false,total:3}});
+const traceHtml=traced.map(x=>x.render().value).join("");
+assert.match(traceHtml,/完整执行轨迹/);
+assert.match(traceHtml,/需要用户授权/);
+console.log("PASS native execution trace and permission events remain expandable");
 
 root.innerHTML='<select><option value="">新建</option><option value="busy" disabled>执行中</option><option value="available">空闲</option></select>';
 global.Option=dom.window.Option;
@@ -240,7 +247,7 @@ console.log("PASS busy or absent target stays invalid until deliberately resolve
 // change meaning when a table divider, a code fence or a link arrives later.
 root.innerHTML='<div id="stream"><button id="older-turns"><span id="older-label"></span></button><div id="turn-limit"></div><div id="transcript"></div></div><button id="jump-latest"></button>';
 for(const key of ["document","HTMLElement","Text"])global[key]=dom.window[key];
-const pane=new renderer.ReadingPane();
+let pane=new renderer.ReadingPane();
 {
   const job={id:"exec",engine:"codex",status:"running",resolved_session_id:"s",prompt:"继续"};
   const session={id:"s",engine:"codex"};
@@ -270,6 +277,43 @@ const pane=new renderer.ReadingPane();
   console.log("PASS active job progress stays within a verified new native session");
 }
 {
+  // A long final answer can extend below the latest prompt. Opening a
+  // session should place that prompt near the top instead of blindly using
+  // scrollHeight. Hidden questions inside collapsed groups are skipped.
+  root.innerHTML='<div id="stream"><button id="older-turns"><span id="older-label"></span></button><div id="turn-limit"></div><div id="transcript"></div></div><button id="jump-latest"></button>';
+  const stream=$("#stream");
+  Object.defineProperties(stream,{clientWidth:{value:720,configurable:true},clientHeight:{value:300,configurable:true},scrollHeight:{value:1000,writable:true,configurable:true}});
+  stream.getBoundingClientRect=()=>({top:10,left:0,right:720,bottom:310,width:720,height:300});
+  const latest={session:{key:"codex:latest"},turns:[
+    {role:"user",text:"旧问题"},{role:"assistant",text:"旧回复",phase:"final_answer"},
+    {role:"user",text:"最新问题"},{role:"assistant",text:"很长的最新回复",phase:"final_answer"}
+  ],live_activity:{tools:[]}};
+  stream.tabIndex=0;
+  const latestPane=new renderer.ReadingPane();
+  latestPane.render(latest,undefined,undefined,true,true);
+  const questions=all("#transcript .user");
+  const lastQuestion=questions.at(-1);
+  lastQuestion.getClientRects=()=>[{top:430,bottom:480,height:50}];
+  lastQuestion.getBoundingClientRect=()=>({top:430,bottom:480,left:0,right:700,width:700,height:50});
+  latestPane.toLatestQuestion();
+  assert.equal(stream.scrollTop,402);
+  assert.equal(stream.ownerDocument.activeElement,stream);
+  assert.ok(stream.hasAttribute("data-auto-focus"));
+  stream.blur();
+  assert.ok(!stream.hasAttribute("data-auto-focus"));
+  stream.focus();
+  assert.ok(!stream.hasAttribute("data-auto-focus"));
+  stream.blur();
+  latestPane.toEnd();
+  assert.equal(stream.scrollTop,stream.scrollHeight);
+  assert.ok(stream.hasAttribute("data-auto-focus"));
+  stream.blur();
+  assert.ok(!stream.hasAttribute("data-auto-focus"));
+  console.log("PASS session switch focuses latest visible question");
+  latestPane.clear();
+  pane=new renderer.ReadingPane();
+}
+{
   const update=(from,to)=>{
     const events=Array.from({length:to-from+1},(_,i)=>{
       const seq=from+i,engine=seq<=12?"codex":"kimi";
@@ -296,6 +340,17 @@ const pane=new renderer.ReadingPane();
   assert.ok(!group.isConnected&&!kept.isConnected&&!$("details.native-turns").open);
   pane.clear();
   console.log("PASS open native groups survive sliding pages without misidentifying replies");
+}
+{
+  for(const status of ["waiting","running","waiting","done"]){
+    const event={seq:71,engine:"codex",native:"codex:s",kind:"say",status,prompt:"继续",reply:status==="done"?"原会话的结果":""};
+    pane.render({session:{key:"codex:s"},turns:[],poly:{events:[event]}},undefined,undefined,false,true);
+    const row=$('.poly-answer[data-seq="71"]');
+    assert.equal(row.hidden,status==="waiting");
+    if(status==="done")assert.ok(row.textContent.includes("原会话的结果"));
+  }
+  pane.clear();
+  console.log("PASS resumed answer visible after waiting, including fast completion");
 }
 function patchAnswer(text){
   const value={session:{key:"codex:test"},turns:[{role:"user",text:"追加"},{role:"assistant",phase:"final_answer",text}]};

@@ -135,12 +135,11 @@ export async function configure(form: HTMLElement, engine: Engine, key: string,
   const match = catalog.models.find(m => m.id === pref?.model ||
     (pref?.model && Object.values(m.variants || {}).includes(pref.model)));
   const variant = Object.entries(match?.variants || {}).find(([, id]) => id === pref?.model)?.[0];
-  const fallback = catalog.models.find(m => m.id === catalog.default);
   const options = catalog.models.map(m => new Option(m.name, m.id));
-  if (!fallback || !options.length) options.unshift(new Option(original ? "沿用会话模型" : "默认模型", ""));
+  options.unshift(new Option(original ? "沿用会话模型" : "原生默认", ""));
   model.replaceChildren(...options);
   model.disabled = !catalog.models.length;
-  model.value = match?.id || (original && !original.model && engine !== "codex" ? "" : fallback?.id) || "";
+  model.value = match?.id || "";
   if (model.selectedIndex < 0) model.selectedIndex = 0;
   note.hidden = !catalog.note;
   note.textContent = catalog.note || "";

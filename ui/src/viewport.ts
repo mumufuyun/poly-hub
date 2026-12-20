@@ -146,10 +146,26 @@ export class Viewport {
     if(!detail)return;
     this.places.delete(key);
     const id=revision(detail);
-    if(!id||this.atEnd)return;
+    if(!id||this.atEnd&&!this.root.querySelector(".at-progress[open]"))return;
     const opened=Array.from(this.root.querySelectorAll("details")).flatMap((el,i)=>el.open?[i]:[]);
     if(this.places.size>=24)this.places.delete(this.places.keys().next().value!);
     this.places.set(key,{revision:id,marker:this.locate().marker,opened,limit});
+  }
+  // A hot swap keeps the exact same transcript, including live jobs without
+  // a stable revision. Transfer geometry and disclosures, never DOM nodes.
+  snapshot(){
+    const opened=Array.from(this.stream.querySelectorAll("details"),el=>el.open);
+    const bottom=this.stream.scrollHeight-this.stream.clientHeight-this.stream.scrollTop<=1;
+    return {places:new Map(this.places),opened,marker:bottom?undefined:this.locate().marker};
+  }
+  resume(saved:ReturnType<Viewport["snapshot"]>){
+    this.places=saved.places;
+    this.stream.querySelectorAll("details").forEach((el,i)=>{
+      if(i<saved.opened.length)el.open=saved.opened[i];
+    });
+    if(saved.marker)this.align(saved.marker);
+    else this.stream.scrollTop=this.stream.scrollHeight;
+    this.sync();
   }
   limit(key:string){return this.places.get(key)?.limit}
   restore(key:string,detail:Detail|undefined){

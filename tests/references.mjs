@@ -38,13 +38,34 @@ try{
  assert.equal((await referenceAction({target:cwd})).mode,"file");
  const code=join(cwd,"index.ts");await writeFile(code,"");
  assert.deepEqual((await referenceAction({target:code+":21"})).args,["-b","com.apple.TextEdit",code]);
+ const preview=(name,op="preview/1",root=cwd)=>openReference({target:"poly-hub:"+op+"/"+name,cwd:root},
+   async()=>assert.fail("preview launched a system app"));
+ const req=await preview(encodeURIComponent(relative)+"#L3-L9","resolve");
+ assert.equal(req.mode,"host");assert.equal(req.path,file);assert.equal(req.uri,uri);assert.equal(req.line,3);
+ assert.equal(req.data,undefined);
+ const doc=await preview(uri);
+ assert.equal(doc.kind,"markdown");assert.equal(doc.data,"测试");
+ assert.equal((await preview(code+":21:4")).line,21);
+ assert.equal((await preview(executable)).mode,"system");
+ assert.equal((await preview(pkg,"resolve")).mode,"system");
+ assert.equal((await preview(cwd)).mode,"system");
+ await mkdir(join(cwd,"other"));
+ assert.equal((await preview(file,"preview/1",join(cwd,"other"))).kind,"external");
+ await writeFile(join(cwd,"large.txt"),Buffer.alloc(800000));
+ assert.equal((await preview("large.txt")).kind,"external");
+ const csv=join(cwd,"data.csv");
+ await writeFile(csv,'标题,内容\n示例,"a,b"\n');
+ assert.deepEqual((await preview(csv)).rows,[["标题","内容"],["示例","a,b"]]);
+ await assert.rejects(()=>preview(web));
+ assert.doesNotMatch(read("[link](poly-hub:preview/1/report.md)"),/data-reference=/);
  await symlink("/etc/hosts",join(cwd,"outside.md"));
  for(const target of ["file://remote/share/report.pdf","file:////server/share","//example.org","/etc/hosts",
      "javascript:alert(1)","data:text/html,abc","ssh://host/","https://user:pass@host/","https://bad\\neighbor",
      "outside.md","../other","%2e%2e%2fother","missing.md","file:///tmp/%00.md","foo\nbar"]){
    await assert.rejects(()=>referenceAction({target,cwd}),undefined,target);
+   await assert.rejects(()=>preview(target),undefined,target);
  }
- console.log("PASS local path, app/command reveal, code, fallback, URL and rejection checks");
+ console.log("PASS native paths, bounded local previews, app/command reveal, code, fallback, URL and rejection checks");
  const beat="<heartbeat><automation_id>test</automation_id><decision>notify</decision><message>简报</message></heartbeat>";
  const report=read("正文部分\n\n"+beat+"\n附注");
  assert.ok(report.includes("正文部分")&&report.includes("简报")&&report.includes("附注")&&!report.includes("heartbeat"));

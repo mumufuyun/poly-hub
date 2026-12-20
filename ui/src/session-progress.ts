@@ -46,6 +46,11 @@ export class SessionProgress {
       }
     });
   }
+  snapshot(){return {choice:new Map(this.choice),expanded:new Map(this.expanded)}}
+  resume(saved:ReturnType<SessionProgress["snapshot"]>){
+    this.choice=saved.choice;
+    this.expanded=saved.expanded;
+  }
   get selected(){ return this.current?.id || ""; }
   has(key:string){ return this.current && matchesRoute(this.current,key); }
   select(session:string,id:string){ this.choice.set(session,id); }

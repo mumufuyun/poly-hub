@@ -59,6 +59,8 @@ const containers=[
 ].join(",");
 
 function mergeBlocks(parent:HTMLElement,source:HTMLElement){
+  // A waiting turn keeps its row key. Restore visibility as soon as it resumes.
+  if(parent.hidden!==source.hidden)parent.hidden=source.hidden;
   if(source.hasAttribute("data-anchor"))parent.dataset.anchor=source.dataset.anchor;
   if(source.hasAttribute("data-origin"))parent.dataset.origin=source.dataset.origin;
   if(parent.tagName==="OL"){
@@ -144,10 +146,40 @@ export class ReadingPane {
   private more=byId<HTMLButtonElement>("older-turns");
   readonly view=new Viewport(this.stream,this.root,byId("jump-latest"));
   private mounted:Mounted[]=[];
+  focusForReading(){
+    const pane=this.stream;
+    if(pane.ownerDocument.activeElement===pane)return;
+    // Scripted focus inherits the browser's last keyboard modality. Keep
+    // scrolling on the pane without painting a ring around the transcript.
+    pane.dataset.autoFocus="";
+    pane.focus({preventScroll:true});
+    const clear=()=>{delete pane.dataset.autoFocus};
+    if(pane.ownerDocument.activeElement===pane)pane.addEventListener("blur",clear,{once:true});
+    else clear();
+  }
   toEnd(){
     this.stream.scrollTop=this.stream.scrollHeight;
     this.view.sync();
-    this.stream.focus({preventScroll:true});
+    this.focusForReading();
+  }
+  /**
+   * Place the latest visible user question near the top of the reading area.
+   * A long final answer can extend well below the question, so scrolling to
+   * scrollHeight makes a newly opened session appear to have skipped the
+   * latest prompt. Hidden questions inside collapsed native groups are
+   * ignored and the normal end position remains the fallback.
+   */
+  toLatestQuestion(){
+    const question=[...this.root.querySelectorAll<HTMLElement>(".user")].reverse()
+      .find(node=>node.getClientRects().length>0&&node.getBoundingClientRect().height>0);
+    if(!question){this.toEnd();return false}
+    const streamTop=this.stream.getBoundingClientRect().top;
+    const target=this.stream.scrollTop+question.getBoundingClientRect().top-streamTop-18;
+    const max=Math.max(0,this.stream.scrollHeight-this.stream.clientHeight);
+    this.stream.scrollTop=Math.max(0,Math.min(max,Math.round(target)));
+    this.view.sync();
+    this.focusForReading();
+    return true;
   }
   busy(value:boolean){
     this.more.setAttribute("aria-busy",String(value));
@@ -165,7 +197,8 @@ export class ReadingPane {
       if(job.status==="running"&&!job.output&&newJobPage(detail,job))job=undefined;
       else detail=undefined;
     }
-    const state=JSON.stringify([detail?.turn_page,detail?.live_activity?.tools,continuation?.prompt,job?.id,job?.prompt]);
+    const state=JSON.stringify([detail?.turn_page,detail?.live_activity?.tools,detail?.trace_page,
+      detail?.trace,continuation?.prompt,job?.id,job?.prompt]);
     const turns=detail?.turns;
     const events=detail?.poly?.events;
     if(!first&&this.turns===turns&&this.events===events&&state===this.state)return;
@@ -184,6 +217,6 @@ export class ReadingPane {
     byId("turn-limit").hidden=!!job||!detail?.turn_page?.limited;
     this.mounted=reconcile(this.root,this.mounted,transcript(detail,job,continuation,this.offset));
     restore?.();
-    if(focused===this.more&&this.more.hidden)this.stream.focus({preventScroll:true});
+    if(focused===this.more&&this.more.hidden)this.focusForReading();
   }
 }

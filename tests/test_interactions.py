@@ -33,6 +33,75 @@ class Checks(TestCase):
                          extra_dirs=[str(self.two), str(self.two), str(self.one)],
                          model="demo-agy-b-medium", reasoning_effort="medium")
 
+    def test_project_names_by_harness(self):
+        shared=["研究小组","Studio, West"]
+        rules=dict(all=shared,agy=[" 原生实验室 ","原生实验室","AG2"],codex=["Board"],kimi=["Notebook"],deepseek=["Engine"])
+        result=bridge.cmd_upsert_project(self.db,dict(id="rules",name="演示",kind="project",harness_projects=rules))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["project"]["agy_projects"],["原生实验室","AG2"])
+        self.assertEqual(result["project"]["codex_projects"],["Board"])
+        self.assertEqual(result["project"]["harness_projects"]["all"],shared)
+        projects=bridge.load_projects(self.db)
+        def match(engine,project="",cwd="",**other):
+            return bridge.classify_session(dict(engine=engine,id="example",project=project,cwd=cwd,**other),projects,{})[0]
+        for engine in ("agy","codex","kimi","deepseek"):
+            self.assertEqual(match(engine,shared[0]),"rules")
+        self.assertEqual(match("codex",codex_projects=["local","BOARD"]),"rules")
+        self.assertEqual(match("agy","AG2"),"rules")
+        self.assertNotEqual(match("agy","Board"),"rules")
+        self.assertNotEqual(match("codex","AG2"),"rules")
+        self.assertEqual(match("kimi",cwd="/tmp/Notebook"),"rules")
+        self.assertEqual(match("deepseek",cwd="/tmp/Engine/"),"rules")
+        self.assertEqual(match("deepseek",cwd="/tmp/Studio, West"),"rules")
+        self.assertNotEqual(match("kimi",cwd="/tmp/Engine"),"rules")
+        self.assertNotEqual(match("kimi",cwd="/tmp/Notebook/chapter"),"rules")
+        self.assertNotEqual(match("kimi",cwd="/tmp/Notebooks"),"rules")
+        self.assertNotEqual(match("kimi","Other","/tmp/Notebook"),"rules")
+        self.assertEqual(self.db.execute("SELECT agy_projects_json FROM projects WHERE id='rules'").fetchone()[0],'["原生实验室", "AG2"]')
+        self.assertEqual(bridge.classify_session(dict(id="example",engine="agy",project="AG2"),projects,{"agy:example":dict(hidden=False,project_id="manual")}),("manual",False))
+
+    def test_harness_paths_and_collisions(self):
+        def create(pid,rules,dirs=None):
+            return bridge.cmd_upsert_project(self.db,dict(id=pid,name=pid,kind="project",cwds=dirs or [],harness_projects=rules))
+        create("one",{"all":["HELLO","Ambiguous","Child"]})
+        create("two",{"kimi":["hello"],"all":["Ambiguous"]},[str(self.one)])
+        projects=bridge.load_projects(self.db)
+        def match(engine,folder):
+            return bridge.classify_session(dict(engine=engine,id="sid",cwd=str(folder)),projects,{})[0]
+        self.assertEqual(match("kimi","/tmp/hello"),"two")
+        self.assertEqual(match("deepseek","/tmp/hello"),"one")
+        self.assertEqual(match("kimi",self.one/"Child"),"two")
+        self.assertNotIn(match("deepseek","/tmp/Ambiguous"),["one","two"])
+        self.assertEqual(match("deepseek",self.one/"Ambiguous"),"two")
+
+    def test_legacy_harness_save_clear_and_reset(self):
+        def up(**kw):
+            return bridge.cmd_upsert_project(self.db,dict(id="rules",name="演示",kind="project",**kw))
+        up()
+        self.db.execute("UPDATE projects SET codex_projects_json=?,agy_projects_json=? WHERE id='rules'",('["Previous"]','["Old"]'))
+        self.db.commit()
+        def classify(name):
+            return bridge.classify_session(dict(id="example",engine="codex",codex_projects=[name]),bridge.load_projects(self.db),{})[0]
+        self.assertEqual(classify("Old"),"rules")
+        up(harness_projects=dict(agy=["Old","New"],deepseek=["Folder"]))
+        self.assertEqual(classify("Old"),"rules")
+        self.assertNotEqual(classify("New"),"rules")
+        self.assertEqual(classify("Previous"),"rules")
+        project=up(agy_projects=["Old"])["project"]
+        self.assertEqual(project["harness_projects"]["deepseek"],["Folder"])
+        for wrong in [None,{"other":["A"]},{"all":"abc"},{"codex":[1]},{"agy":["a\nb"]}]:
+            self.assertFalse(up(harness_projects=wrong)["ok"])
+        self.assertEqual(classify("Previous"),"rules")
+        up(harness_projects=dict(agy=[],codex=[],deepseek=[]))
+        self.assertNotEqual(classify("Old"),"rules")
+        self.assertNotEqual(classify("Previous"),"rules")
+        up(harness_projects=dict(kimi=["Folder"]))
+        bridge.cmd_delete_project(self.db,"rules")
+        self.assertEqual(up()["project"]["harness_projects"]["kimi"],[])
+        up(harness_projects=dict(kimi=["Folder"]))
+        hs.reset_taxonomy(self.db)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM meta WHERE key GLOB 'harness-projects:*'").fetchone())
+
     def test_nested_legacy_title(self):
         p="【跨端接力任务：A → B】\n\n- 源会话：【跨端接力任务：B → A】 - 源会话：原论文（agy:123）\n- 本次交接指令：\n核对公式"
         task=hs.row_to_task(dict(title="接力(A→B): 【跨端接力任务：B → A】",prompt=p,workflow_json=""))
@@ -141,7 +210,12 @@ class Checks(TestCase):
     def test_real_worker_with_simulated_cli(self):
         # Run an actual local subprocess that only echoes flags and prints a diagnostic.
         cli = self.one / "sample"
-        cli.write_text("#!/bin/sh\nprintf 'diagnostics\\n' >&2\nprintf '%s\\n' \"$@\"\n")
+        cli.write_text("""#!/usr/bin/env python3
+import sys,json
+print("diagnostics",file=sys.stderr)
+print(json.dumps(dict(type="session",sessionId="session-fixture")))
+print(json.dumps(dict(type="final",sessionId="session-fixture",reason={"kind":"completed"},text="\\n".join(sys.argv[1:]))))
+""")
         cli.chmod(0o700)
         with mock.patch.object(bridge.subprocess, "Popen") as run:
             run.return_value.pid = 1234
@@ -372,15 +446,16 @@ class Checks(TestCase):
         row = self.db.execute("SELECT target_session_id FROM session_bridges WHERE source_key = 'agy:app-new'").fetchone()
         self.assertEqual(row["target_session_id"], "cli-new-1")
 
-        # Headless agy flags: execute uses the workspace sandbox; plan uses --mode plan
+        # Normal calls inherit the native CLI defaults. Internal planning stays sandboxed.
         with mock.patch.object(worker.ar, "find_bin", return_value="/sample/agy"):
             cmd_exec, err1 = worker.build_command("agy", "do it", "sid1", self.one, "demo-agy-a-high", "", "", self.two / "o", [], agy_mode="execute")
             cmd_plan, err2 = worker.build_command("agy", "plan it", "sid1", self.one, "demo-agy-a-high", "", "", self.two / "o", [], agy_mode="plan")
         self.assertIsNone(err1)
         self.assertIsNone(err2)
-        self.assertIn("--sandbox", cmd_exec)
         self.assertNotIn("--dangerously-skip-permissions", cmd_exec)
-        self.assertEqual(cmd_exec[cmd_exec.index("--mode")+1],"accept-edits")
+        self.assertNotIn("--sandbox",cmd_exec)
+        self.assertNotIn("--mode",cmd_exec)
+        self.assertNotIn("--disable-slash-commands",cmd_exec)
         self.assertIn("--mode", cmd_plan)
         self.assertEqual(cmd_plan[cmd_plan.index("--mode") + 1], "plan")
         self.assertNotIn("--dangerously-skip-permissions", cmd_plan)

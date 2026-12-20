@@ -1,6 +1,7 @@
 """A Poly conversation owns an ordered public timeline, never a native transcript."""
 from __future__ import annotations
-import hashlib
+import hashlib,uuid,re
+import dialogue
 import json
 import sqlite3
 from pathlib import Path
@@ -9,7 +10,45 @@ import poly_context as context
 import transcript
 from workflow import compact, session_links
 
-ACTIVE=("queued","running")
+ACTIVE=("queued","running","waiting")
+CONTINUATION_MODES=("auto","reuse","new","fork")
+
+
+def init_parallel(db):
+    # Additive schema. A 2.4 worker has no marker and therefore keeps its
+    # original reservation until it exits, even during a rolling upgrade.
+    db.execute("""CREATE TABLE IF NOT EXISTS poly_leads(
+        job TEXT PRIMARY KEY,phase TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS poly_turn_context(
+        job TEXT PRIMARY KEY, skipped TEXT NOT NULL, notes TEXT NOT NULL,
+        dependency INTEGER NOT NULL DEFAULT 0, delivered TEXT NOT NULL DEFAULT '[]')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS poly_gaps(
+        root TEXT NOT NULL,native TEXT NOT NULL,seq INTEGER NOT NULL,
+        PRIMARY KEY(root,native,seq))""")
+
+
+def coordinating(db,jid):
+    return db.execute("SELECT 1 FROM poly_leads WHERE job=? AND phase!='summary'",(jid,)).fetchone() is not None
+
+
+def session_busy(db,engine,sid,exclude=""):
+    """The physical writer for this native thread. Call under BEGIN IMMEDIATE before reserving."""
+    if not sid:return None
+    aliases={sid}
+    if engine=="agy":
+        # A desktop chat and its backing CLI thread use the same write slot.
+        aliases.update(row[0] for row in db.execute("""SELECT target_session_id FROM session_bridges
+                WHERE source_key=? AND target_engine='agy' AND target_session_id!=''""",("agy:"+sid,)))
+        for target in tuple(aliases):
+            aliases.update(row[0][4:] for row in db.execute("""SELECT source_key FROM session_bridges
+                WHERE target_engine='agy' AND target_session_id=? AND source_key LIKE 'agy:%'""",(target,)))
+    ids=tuple(aliases)
+    fields=",".join("?" for _ in ids)
+    return db.execute(f"""SELECT j.* FROM jobs j WHERE j.engine=? AND j.id!=?
+            AND j.status IN ('queued','running','waiting')
+            AND (j.session_id IN ({fields}) OR j.resolved_session_id IN ({fields}))
+            AND NOT EXISTS(SELECT 1 FROM poly_leads l WHERE l.job=j.id AND l.phase!='summary')
+            ORDER BY j.rowid LIMIT 1""",(engine,exclude,*ids,*ids)).fetchone()
 
 
 def virtual(key):
@@ -36,6 +75,7 @@ def participants(db,root):
 
 
 def assert_available(db,key,root):
+    hs.assert_visible(db,key)
     m=member(db,key)
     if m and m["root"]!=root:
         raise ValueError("此原生会话已属于其他主会话，请选择新会话")
@@ -43,6 +83,49 @@ def assert_available(db,key,root):
         raise ValueError("该原生会话已隐藏")
     if key.startswith("agy:") and db.execute("SELECT 1 FROM poly_internal WHERE sid=?",(split(key)[1],)).fetchone():
         raise ValueError("不能使用后台摘要会话")
+
+
+def _continuation_target(db, root, engine, target, mode):
+    """Resolve an unambiguous native session for the next Poly turn."""
+    mode=(mode or "auto").strip().lower()
+    if mode not in CONTINUATION_MODES:
+        raise ValueError("无效的会话模式，请选择继续、新建或 Fork")
+    target=(target or "").strip()
+    if target and split(target)[0]!=engine:
+        raise ValueError("目标助手已变化")
+    if mode=="new":
+        if target:
+            raise ValueError("新建模式不能指定已有原生会话")
+        return "",mode
+    if target:
+        return target,mode
+    if not root or virtual(root):
+        return "",mode
+    candidates=[]
+    for row in participants(db,root):
+        key=row["native"]
+        if virtual(key) or split(key)[0]!=engine:
+            continue
+        try:
+            assert_available(db,key,root)
+        except ValueError:
+            continue
+        # Occupancy affects *when* we deliver, never *where*. The queue
+        # must see the user's original destination, even when it is busy.
+        candidates.append(key)
+    if mode in ("reuse","fork"):
+        if not candidates:
+            raise ValueError("当前主会话没有可续用的原生会话，请改为新建")
+        if len(candidates)>1:
+            raise ValueError("当前助手有多条原生会话，请选择目标会话")
+        return candidates[0],mode
+    owner=db.execute("SELECT owner FROM poly_rooms WHERE root=?",(root,)).fetchone()
+    owner_key=owner[0] if owner else ""
+    if owner_key in candidates and split(owner_key)[0]==engine:
+        return owner_key,mode
+    if len(candidates)==1:
+        return candidates[0],mode
+    return "",mode
 
 
 def snapshot(api,db,key):
@@ -67,27 +150,64 @@ def signatures(pairs):
     return [hashlib.sha256(json.dumps(p,ensure_ascii=False).encode()).hexdigest() for p in pairs]
 
 
+def steered_echo(db,root,key,prompt,reply):
+    # Some native transcripts store a second user entry for live input. Their
+    # final answer then appears paired with that entry, not the initial text.
+    # Match only an acknowledged correction AND the completed response.
+    rows=db.execute("""SELECT e.seq,e.job,e.prompt,e.reply FROM poly_events e
+        WHERE e.root=? AND e.native=? AND e.echoed=0 AND e.status='done'
+        AND EXISTS(SELECT 1 FROM steer_receipts x WHERE x.job_id=e.job AND x.status='accepted')
+        ORDER BY e.seq""",(root,key))
+    for row in rows:
+        if not reply_matches(split(key)[0],reply,row["reply"]):continue
+        extra=[transcript.clean(r[0],"user") for r in db.execute("""SELECT prompt FROM steer_receipts
+            WHERE job_id=? AND status='accepted' ORDER BY rowid""",(row["job"],))]
+        if extra and (prompt==extra[-1] or prompt=="\n".join([row["prompt"].strip(),*extra])):
+            return row
+
+
 def append_native(db,root,key,pairs,kind="native"):
     for prompt,reply in pairs:
+        if dialogue.is_control(reply):continue
         # The worker and the native client both expose a Hub turn. Match just
         # one unconsumed echo, so a later identical user request remains valid.
         echo=db.execute("""SELECT seq FROM poly_events WHERE root=? AND native=? AND job IS NOT NULL
-            AND echoed=0 AND status='done' AND prompt IN (?,?) ORDER BY seq LIMIT 1""",(root,key,prompt,
+            AND echoed=0 AND status='done' AND trim(prompt,?) IN (?,?) ORDER BY seq LIMIT 1""",
+                (root,key," \t\r\n\v\f\u00a0\u3000",prompt,
                 prompt[6:] if key.startswith("agy:") and prompt.startswith("/plan ") else prompt)).fetchone()
+        if not echo:
+            echo=db.execute("""SELECT seq FROM poly_events JOIN poly_receipts USING(job) WHERE root=? AND native=?
+                    AND echoed=0 AND status='done' AND poly_receipts.prompt=? AND poly_receipts.reply=? LIMIT 1""",
+                    (root,key,hashlib.sha256(prompt.encode()).hexdigest(),hashlib.sha256(reply.encode()).hexdigest())).fetchone()
+        if not echo:
+            echo=steered_echo(db,root,key,prompt,reply)
         if echo:
             db.execute("UPDATE poly_events SET echoed=1 WHERE seq=?", (echo[0],))
             continue
-        db.execute("""INSERT INTO poly_events(root,native,engine,kind,prompt,reply,stamp)
+        q=db.execute("""INSERT INTO poly_events(root,native,engine,kind,prompt,reply,stamp)
                       VALUES(?,?,?,?,?,?,?)""",(root,key,split(key)[0],kind,prompt,reply,hs.now_iso()))
+        dialogue.index(db,root,q.lastrowid,prompt+"\n"+reply,"原生会话")
 
 
-def sync(api,db,root):
+def sync_busy(db,key):
+    eng,sid=split(key)
+    if session_busy(db,eng,sid):return True
+    # A delegate's private turn is confirmed and consumed by link_step()
+    # immediately after completion. Never race that receipt or re-import
+    # the task body as an ordinary user request in another worker.
+    return db.execute("""SELECT 1 FROM jobs j JOIN studio_parts p ON p.job=j.id
+        JOIN studio_parts l ON l.run=p.run AND l.role='lead'
+        JOIN jobs a ON a.id=l.job AND a.status IN ('queued','running','waiting')
+        WHERE p.role='delegate' AND j.engine=? AND (j.session_id=? OR j.resolved_session_id=?) LIMIT 1""",
+        (eng,sid,sid)).fetchone() is not None
+
+
+def sync(api,db,root,*,unavailable=None):
     """Read native histories outside the writer lock. Compare the old cursor before appending."""
     missing=[]
-    if active(db,root):return missing
     for m in participants(db,root):
         key=m["native"]
-        if virtual(key):continue
+        if virtual(key) or sync_busy(db,key):continue
         try:
             assert_available(db,key,root)
             shot=snapshot(api,db,key)
@@ -97,6 +217,9 @@ def sync(api,db,root):
         if not shot:
             missing.append(key)
             continue
+        # Retain readable history for archived threads without offering them for reuse.
+        if unavailable is not None and shot[0].get("archived"):
+            unavailable.add(key)
         pairs=[p for p in shot[1] if p[1]]
         new=signatures(pairs)
         old=json.loads(m["cursor"])
@@ -121,7 +244,7 @@ def sync(api,db,root):
         with db:
             db.execute("BEGIN IMMEDIATE")
             fresh=member(db,key)
-            if not fresh or fresh["cursor"]!=m["cursor"] or active(db,root):continue
+            if not fresh or fresh["cursor"]!=m["cursor"] or sync_busy(db,key):continue
             db.execute("UPDATE poly_members SET cursor=? WHERE native=?",(json.dumps(new),key))
             before=db.execute("SELECT max(seq) FROM poly_events WHERE root=?",(root,)).fetchone()[0]
             append_native(db,root,key,pairs[match:])
@@ -133,20 +256,22 @@ def sync(api,db,root):
 
 def active(db,root):
     return db.execute("""SELECT j.* FROM poly_events e JOIN jobs j ON e.job=j.id
-            WHERE e.root=? AND j.status IN ('queued','running','waiting') LIMIT 1""",(root,)).fetchone()
+            WHERE e.root=? AND j.status IN ('queued','running','waiting') ORDER BY (j.status='waiting') DESC,e.seq DESC LIMIT 1""",(root,)).fetchone()
 
 
-def finish(db,jid):
+def finish(db,jid,*,hub_only=False):
     """Runs inside the job finalization transaction. Only successful sends advance receipts."""
     e=db.execute("SELECT * FROM poly_events WHERE job=?",(jid,)).fetchone()
     if not e or e["status"] not in ACTIVE:return
     job=db.execute("SELECT * FROM jobs WHERE id=?",(jid,)).fetchone()
     if not job or job["status"] in ACTIVE:return
     root=e["root"]
-    key=e["native"]
+    # An internal read-only summary belongs to the Hub turn only. The next
+    # native send must still receive it, so do not acknowledge a native write.
+    key="" if hub_only else e["native"]
     engine=e["engine"]
     status=job["status"]
-    if status=="done":
+    if status=="done" and not hub_only:
         sid=job["resolved_session_id"] or job["session_id"]
         if sid and not key:
             key=engine+":"+sid
@@ -156,14 +281,26 @@ def finish(db,jid):
         if key:
             db.execute("""INSERT OR IGNORE INTO poly_members(native,root,label,linked,cursor)
                  VALUES(?,?,?,?,?)""",(key,root,e["prompt"][:60],0,"[]"))
+            context.acknowledge(db,e,key)
             db.execute("""UPDATE poly_members SET ack=max(ack,?),
-                last_main=CASE WHEN ?='say' THEN ? ELSE last_main END WHERE native=? AND root=?""",
+                last_main=CASE WHEN ?='say' THEN max(last_main,?) ELSE last_main END WHERE native=? AND root=?""",
                 (e["until_seq"],e["kind"],e["seq"],key,root))
             if virtual(root) and key!=root:
                 db.execute("DELETE FROM poly_members WHERE root=? AND native=?",(root,root))
             if e["kind"]=="say":
-                db.execute("UPDATE poly_rooms SET owner=? WHERE root=?",(key,root))
+                # The most recent successful user turn owns the conversation.
+                # A slow earlier summary cannot steal it back by finishing last.
+                db.execute("""UPDATE poly_rooms SET owner=? WHERE root=? AND NOT EXISTS(
+                    SELECT 1 FROM poly_members WHERE root=? AND last_main>?)""",
+                    (key,root,root,e["seq"]))
     text=job["output"] if status=="done" else job["error"]
+    if status=="failed" and job["output"] and job["error"].startswith("交付待核实"):
+        text+="\n\n"+job["output"]
+    if status!="done" or key:
+        db.execute("""DELETE FROM poly_gaps WHERE root=? AND seq=? AND (native=? OR ?!='done')""",
+                   (root,e["seq"],key,status))
+    if status=="done":dialogue.index(db,root,e["seq"],text,engine)
+    else:db.execute("UPDATE poly_requests SET state='cancelled',result='步骤已结束' WHERE lead=? AND state='open'",(jid,))
     db.execute("UPDATE poly_events SET status=?,native=?,reply=? WHERE seq=?",(status,key,text,e["seq"]))
     db.execute("UPDATE poly_rooms SET updated=? WHERE root=?",(hs.now_iso(),root))
 
@@ -178,9 +315,86 @@ def settle(db):
 
 
 def meta(db,r):
-    return dict(root=r["root"],owner=r["owner"],version=r["version"],members=[
+    identity=db.execute("SELECT conversation FROM poly_identity WHERE root=?",(r["root"],)).fetchone()
+    pending=dialogue.cards(db,r["root"],True)
+    return dict(extra_dirs=inherited_dirs(db,r["root"],r["project"],r["cwd"]),conversation_id=identity[0] if identity else "",requests=pending,pending=len(pending),root=r["root"],owner=r["owner"],version=r["version"],members=[
         dict(key=m["native"],engine=split(m["native"])[0],label=m["label"],
-             last=m["last_main"],ack=m["ack"],linked=bool(m["linked"])) for m in participants(db,r["root"])])
+             step=m["last_main"]<0,last=m["last_main"],ack=m["ack"],linked=bool(m["linked"])) for m in participants(db,r["root"]) if not virtual(m["native"])])
+
+
+def reply_matches(engine,observed,output):
+    """An Antigravity transcript can retain byte-counted bookends of a full CLI reply."""
+    if not output or not observed:return False
+    if observed==output:return True
+    if engine!="agy":return False
+    markers=list(re.finditer(r"\n<truncated ([1-9][0-9]{0,9}) bytes>\n",observed))
+    if len(markers)!=1:return False
+    cut=markers[0]
+    left,right=observed[:cut.start()],observed[cut.end():]
+    if not (output.startswith(left) and output.endswith(right)):return False
+    a,b=len(left.encode()),len(right.encode())
+    return min(a,b)>=1024 and a+b+int(cut[1])==len(output.encode())
+
+
+def step_receipt(db,scope,sid):
+    return db.execute("""SELECT j.output,j.session_id,r.context,p.position,j.id
+        FROM jobs j JOIN studio_parts p ON p.job=j.id AND p.role='delegate'
+        JOIN studio_runs r ON r.id=p.run AND r.kind='mention'
+        JOIN studio_parts l ON l.run=r.id AND l.role='lead' AND l.position=0
+        JOIN poly_events e ON e.job=l.job AND e.root=r.root
+        WHERE j.id=? AND l.job=? AND r.root=? AND p.position=? AND j.engine=?
+          AND j.status='done' AND j.resolved_session_id=?""",
+        (scope["job"],scope["lead"],scope["root"],scope["step"],scope["engine"],sid)).fetchone()
+
+
+def link_step(db,scope,sid,output):
+    """Validate a completed @ receipt and index its native thread, without importing the step."""
+    if not scope or not scope["step"] or not sid or not output:return False
+    root=scope["root"]
+    key=scope["engine"]+":"+sid
+    try:
+        import bridge
+        receipt=step_receipt(db,scope,sid)
+        if not receipt or receipt["output"]!=output or receipt["session_id"] not in ("",sid):return False
+        found=snapshot(bridge,db,key)
+        if not found or found[0].get("archived"):return False
+        pairs=[pair for pair in found[1] if pair[1]]
+        if not pairs or not reply_matches(scope["engine"],pairs[-1][1],output):return False
+        cursor=signatures(pairs)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            assert_available(db,key,root)
+            assert_available(db,root,root)
+            if not room(db,root) or not step_receipt(db,scope,sid):return False
+            existing=member(db,key)
+            if existing:
+                if existing["root"]!=root or receipt["session_id"]!=sid:return False
+                # Consume the private delegation only. Never overwrite pending native turns.
+                old=json.loads(existing["cursor"])
+                if old==cursor:return True
+                if (old and (len(cursor)<2 or old[-1]!=cursor[-2])) or (not old and len(cursor)>1):return False
+                db.execute("UPDATE poly_members SET cursor=? WHERE native=? AND root=?",
+                           (json.dumps(cursor),key,root))
+                return True
+            if room(db,key) or receipt["session_id"]:return False
+            if db.execute("""SELECT 1 FROM jobs j JOIN studio_parts p ON p.job=j.id
+                JOIN studio_runs r ON r.id=p.run WHERE j.engine=? AND j.resolved_session_id=?
+                AND r.root!=?""",(scope["engine"],sid,root)).fetchone():return False
+            steps=json.loads(receipt["context"]).get("steps",[])
+            task=steps[scope["step"]-1]["task"] if len(steps)>=scope["step"] else ""
+            label=" ".join(task.split())[:56] or "第 "+str(scope["step"])+" 步"
+            db.execute("""INSERT INTO poly_members(native,root,label,linked,cursor,last_main)
+                  VALUES(?,?,?,1,?,-1)""",(key,root,label,json.dumps(cursor)))
+            return True
+    except (ValueError,OSError,sqlite3.Error,getattr(hs.ar,"AgyIndexUnavailable",OSError)):
+        return False
+
+
+def display_time(value):
+    # Native summaries are Shanghai wall time, whereas Poly stores ISO instants.
+    if isinstance(value,str) and len(value)==16 and value[10]==" ":
+        value += "+08:00"
+    return hs.ar.parse_timestamp(value)
 
 
 def decorate(db,items):
@@ -190,7 +404,7 @@ def decorate(db,items):
     ignored={r[0] for r in db.execute("SELECT sid FROM poly_internal")}
     items=[s for s in items if not (s["engine"]=="agy" and s["id"] in ignored)]
     plans={r[0] for r in db.execute("""SELECT j.engine||':'||j.resolved_session_id FROM jobs j
-          JOIN studio_parts p ON p.job=j.id WHERE p.role='planner' AND j.resolved_session_id!=''""")}
+          JOIN studio_parts p ON p.job=j.id WHERE p.role IN ('planner','internal_summary') AND j.resolved_session_id!=''""")}
     items=[s for s in items if s["key"] not in plans]
     bykey={s["key"]:s for s in items}
     children=set()
@@ -206,28 +420,38 @@ def decorate(db,items):
                       project_id=r["project"],session_kind="interactive",is_sidecar=False,pinned=False,
                       preview="",model="",live_state="idle",is_active=False,kind_badge="",updated_epoch=0)
             items.append(root)
+        if virtual(key):
+            override=db.execute("SELECT * FROM session_preferences WHERE session_key=?",(key,)).fetchone()
+            if override:
+                data=dict(override)
+                root["pinned"]=bool(data.get("pinned"))
+                if data.get("alias"):root["title"]=root["alias"]=data["alias"]
         root["poly"]=info
         root["project_id"]=r["project"]
         updated=r["updated"]
         for m in info["members"]:
+            # Reuse the live state already computed before nesting the native rows.
+            child=bykey.get(m["key"],{})
+            if child.get("live_state")=="running" or session_busy(db,*split(m["key"])):
+                root.setdefault("busy_natives",[]).append(m["key"])
             if m["key"]!=key:
                 child=bykey.get(m["key"])
-                if not child or not child.get("pinned"):
-                    children.add(m["key"])
+                children.add(m["key"])
                 if child:
                     child["poly_parent"]=key
                     # Keep aliases searchable after nesting the linked session.
                     if child.get("alias"):m["label"]=child["alias"]
                     if child.get("is_active"):root["is_active"]=True
-                    updated=max(updated,child.get("updated") or "")
-        ts=hs.ar.parse_timestamp(updated)
+                    if display_time(child.get("updated"))>display_time(updated):
+                        updated=child["updated"]
+        ts=display_time(updated)
         if ts>root["updated_epoch"]:
             root.update(updated=updated,updated_epoch=ts)
         if hs.ar.parse_timestamp(hs.now_iso())-ts<172800:root["is_active"]=True
         j=active(db,key)
         if j:
             root.update(is_active=True,live_state="running" if j["status"]!="waiting" else "attention",
-                        live_detail="等待桌面回复" if j["status"]=="waiting" else "执行中")
+                        live_detail="等你处理" if j["status"]=="waiting" else "执行中")
     return [s for s in items if s["key"] not in children]
 
 
@@ -237,15 +461,21 @@ def detail(api,db,p):
     root=p["root"]
     if not room(db,root):raise ValueError("主会话已变化，请刷新")
     assert_available(db,root,root)
-    missing=sync(api,db,root)
+    unavailable=set()
+    missing=sync(api,db,root,unavailable=unavailable)
     limit=min(200,max(12,int(p.get("limit",36))))
     with db:
         db.execute("BEGIN")
         r=room(db,root)
         info=meta(db,r)
+        for m in info["members"]:
+            if m["key"] in unavailable:m["unavailable"]=True
         import studio
+        info["requests"]=dialogue.cards(db,root)
+        info["assets"]=dialogue.assets(db,root)
+        excluded={a[0] for a in db.execute("SELECT seq FROM poly_excluded WHERE root=?",(root,))}
         info["studio"]=studio.overview(db,root,r["project"])
-        events=db.execute("""SELECT e.*,j.task_id,j.status AS live,j.model,j.reasoning_effort,
+        events=db.execute("""SELECT e.*,j.task_id,j.status AS live,j.model,j.reasoning_effort,j.native_json,
                      f.id AS fork_job_id, f.status AS fork_status
               FROM poly_events e LEFT JOIN jobs j ON e.job=j.id
               LEFT JOIN jobs f ON f.fork_from_job=j.id AND f.fork_from_job!=''
@@ -255,13 +485,28 @@ def detail(api,db,p):
         listing=[]
         total=0
         for row in events[:limit]:
-            item=dict(row)
+            item=dict(row,excluded=row["seq"] in excluded)
             item["status"]=item.pop("live") or item["status"]
+            # Keep the control-plane event separate from its execution-plane
+            # session. The UI can open the native transcript on demand without
+            # pretending that the summarized Poly reply is the full trace.
+            if item.get("native") or item.get("job"):
+                item["execution"]={"engine":item.get("engine"),"session":item.get("native"),
+                                   "job":item.get("job"),"status":item.get("status"),
+                                   "trace_available":True}
+            if not listing and item["status"]=="cancelled" and dialogue.stopped_before_delivery(db,root,item["job"]):
+                item["can_continue"]=True
+            native=item.pop("native_json",None)
+            if native and item["status"]=="running" and json.loads(native).get("phase") not in ("input","answered"):
+                state=json.loads(native)
+                item["native_delivery"]={k:state[k] for k in ("phase","reason","token") if k in state}
             total+=len(item["prompt"])+len(item["reply"])
             if total>400000 and listing:break
             if item.get("job"):
                 progress=mentions.progress(db,item["job"])
-                if progress:item["coordination"]=progress
+                if progress:
+                    item["coordination"]=progress
+                    item["coordinating"]=item["status"] in ACTIVE and coordinating(db,item["job"])
             listing.append(item)
         # Keep workflow navigation on the shared timeline. Only pass stage
         # pointers, never copy step instructions or results into shared context.
@@ -287,11 +532,11 @@ def detail(api,db,p):
 
 
 def record(db,jid,spec):
-    """Atomically reserve the room together with the queued job, before launch."""
+    """Append one independent public turn within spawn_job's transaction."""
     if not spec:return
     root=spec["root"]
     r=room(db,root)
-    if (r and r["version"]!=spec["version"]) or (not r and spec["version"]) or active(db,root):
+    if (r and r["version"]!=spec["version"]) or (not r and spec["version"]):
         raise ValueError("此对话已在另一个窗口推进，请刷新后再发送")
     assert_available(db,root,root)
     key=spec["target"]
@@ -300,19 +545,57 @@ def record(db,jid,spec):
         s=spec["source"]
         db.execute("INSERT INTO poly_rooms VALUES(?,?,?,?,?,0,?)",
                    (root,s["project_id"],s["title"],s["cwd"],root,hs.now_iso()))
-        db.execute("INSERT INTO poly_members(native,root,label,cursor) VALUES(?,?,?,?)",
-                   (root,root,s["title"],json.dumps(signatures(spec["initial"]))))
+        if not virtual(root):
+            db.execute("INSERT INTO poly_members(native,root,label,cursor) VALUES(?,?,?,?)",
+                       (root,root,s["title"],json.dumps(signatures(spec["initial"]))))
         append_native(db,root,root,spec["initial"],"origin")
     if key and not member(db,key):
         # Existing independent clients are opt-in. Mark the entire previous log as already seen.
         db.execute("INSERT INTO poly_members(native,root,label,linked,cursor) VALUES(?,?,?,1,?)",
                    (key,root,spec["title"],json.dumps(signatures(spec["prior"]))))
     until=db.execute("SELECT coalesce(max(seq),0) FROM poly_events WHERE root=?",(root,)).fetchone()[0]
-    if not spec.get("include",True):until=0
-    db.execute("""INSERT INTO poly_events(root,native,engine,kind,prompt,stamp,job,status,until_seq,context_mode)
-          VALUES(?,?,?,?,?,?,?,?,?,?)""",(root,key,spec["engine"],spec["kind"],spec["prompt"],hs.now_iso(),jid,
-          "queued",until,spec.get("context_mode","")))
+    if spec["kind"]=="native" or not spec.get("include",True):until=0
+    db.execute("""INSERT INTO poly_events(root,native,engine,kind,prompt,stamp,job,status,until_seq,context_mode,continuation_mode)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)""",(root,key,spec["engine"],spec["kind"],spec["prompt"],hs.now_iso(),jid,
+          "queued",until,spec.get("context_mode",""),spec.get("continuation_mode","auto")))
+    seq=db.execute("SELECT seq FROM poly_events WHERE job=?",(jid,)).fetchone()[0]
+    dialogue.index(db,root,seq,spec["prompt"],"用户")
+    if spec["kind"]!="native" and spec.get("include",True):
+        context.freeze(db,root,jid,until,spec.get("after_job",""))
+        db.execute("INSERT OR IGNORE INTO poly_inputs VALUES(?,?)",(jid,json.dumps(assets_for_send(db,root,until),ensure_ascii=False)))
     db.execute("UPDATE poly_rooms SET version=version+1,updated=? WHERE root=?",(hs.now_iso(),root))
+
+
+def assets_for_send(db,root,until):
+    unfinished={r[0] for r in db.execute("SELECT seq FROM poly_events WHERE root=? AND seq<=? AND status!='done'",(root,until))}
+    return [a for a in dialogue.assets(db,root) if not a["excluded"] and a["seq"]<=until and a["seq"] not in unfinished][:20]
+
+
+def inherited_dirs(db,root,project,cwd,sid="",engine=""):
+    """Reuse explicit roots only in their original conversation and project."""
+    if not cwd or not root:return []
+    row=db.execute("""SELECT j.extra_dirs_json FROM jobs j JOIN poly_events e ON e.job=j.id
+        WHERE e.root=? AND j.project_id=? AND j.cwd=? AND j.status='done'
+        ORDER BY (j.engine=? AND (j.session_id=? OR j.resolved_session_id=?)) DESC,e.seq DESC LIMIT 1""",
+        (root,project,str(cwd),engine,sid,sid)).fetchone()
+    return json.loads(row[0] or "[]") if row else []
+
+
+def create(api,db,directory,p):
+    engine=api.normalize(p.get("engine") or "agy")
+    if engine not in api.ENGINES:raise ValueError("请选择助手")
+    pid=p.get("project_id") or "inbox"
+    text=p["prompt"]
+    if not text.strip():raise ValueError("请填写任务指令")
+    key=engine+":poly-"+uuid.uuid4().hex
+    spec=dict(root=key,kind="say",engine=engine,target="",prompt=text,version=0,initial=[],new_room=True,
+              continuation_mode="new",
+              source=dict(project_id=pid,title=text.strip().splitlines()[0][:60]))
+    response=api.spawn_job(db,directory,engine=engine,project_id=pid,prompt=text,cwd=p.get("cwd",""),
+        extra_dirs=p.get("extra_dirs"),model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
+        continuation_mode="new",poly_spec=spec)
+    if response.get("job"):response.update(root=key,room=meta(db,room(db,key)))
+    return response
 
 
 def send(api,db,directory,p):
@@ -320,16 +603,18 @@ def send(api,db,directory,p):
     settle(db)
     root=p["root"]
     engine=p["engine"]
-    target=p["target"]
-    text=p["prompt"].strip()
-    if not text or engine not in api.ENGINES or p["kind"] not in ("native","say","call"):
+    mode=(p.get("continuation_mode") or "auto").strip().lower()
+    target,mode=_continuation_target(db,root,engine,p.get("target",""),mode)
+    text=p["prompt"]
+    if not text.strip() or engine not in api.ENGINES or p["kind"] not in ("native","say","call"):
         raise ValueError("请检查助手和指令")
     if target and split(target)[0]!=engine:raise ValueError("目标助手已变化")
     assert_available(db,root,root)
     r=room(db,root)
-    if active(db,root) or (r["version"] if r else 0)!=p["version"]:
-        raise ValueError("此会话已有新进展，请等待完成并刷新")
-    spec=dict(p,prompt=text)
+    if (r["version"] if r else 0)!=p["version"]:
+        raise ValueError("此会话已有新进展，请刷新后再发送")
+    spec=dict(p,prompt=text,target=target,continuation_mode=mode)
+    if p["kind"]=="native":spec["include"]=False
     if r:
         pid,cwd=r["project"],r["cwd"]
         sync(api,db,root)
@@ -349,9 +634,11 @@ def send(api,db,directory,p):
         assert_available(db,target,root)
         sid=split(target)[1]
         if member(db,target) or target==root:
-            if not api.exact_session(engine,sid,db):raise ValueError("原生会话暂不可用，请改选新会话")
-            latest=db.execute("""SELECT cwd FROM jobs WHERE engine=? AND (session_id=? OR resolved_session_id=?)
-                    AND status='done' ORDER BY rowid DESC LIMIT 1""",(engine,sid,sid)).fetchone()
+            dest=api.exact_session(engine,sid,db)
+            if not dest:raise ValueError("原生会话暂不可用，请改选新会话")
+            if p["kind"]=="native" and dest.get("cwd"):cwd=dest["cwd"]
+            latest=db.execute("""SELECT cwd FROM jobs WHERE project_id=? AND engine=? AND (session_id=? OR resolved_session_id=?)
+                    AND status='done' ORDER BY rowid DESC LIMIT 1""",(pid,engine,sid,sid)).fetchone()
             if latest and latest[0]:cwd=latest[0]
         else:
             cwd=api.target_session(db,engine,sid,pid)
@@ -359,5 +646,7 @@ def send(api,db,directory,p):
             if not shot:raise ValueError("原生会话暂不可用，请改选新会话")
             item,pairs=shot
             spec.update(title=(item.get("title") or sid)[:80],prior=[x for x in pairs if x[1]])
-    return api.spawn_job(db,directory,engine=engine,session_id=sid,cwd=cwd,project_id=pid,prompt=text,
-                         model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),poly_spec=spec)
+    extra=inherited_dirs(db,root,pid,cwd,sid,engine) if p.get("include",True) or sid else []
+    return api.spawn_job(db,directory,engine=engine,session_id=sid,cwd=cwd,project_id=pid,prompt=text,extra_dirs=extra,
+                         model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
+                         continuation_mode=mode,poly_spec=spec)

@@ -83,7 +83,7 @@ window.__ModuleLoader__.load({
             child.referrerPolicy='no-referrer';
             child.style.cssText='display:block;width:100%;height:100%;border:0;background:transparent;app-region:no-drag';
             const policy="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
-            child.srcdoc=html.replace('<head>','<head><meta http-equiv="Content-Security-Policy" content="'+policy+'"><style>[data-action="open-file"]{display:none!important}</style>');
+            child.srcdoc=html.replace('<head>','<head><meta http-equiv="Content-Security-Policy" content="'+policy+'">');
             frame=child;
             timeout=setTimeout(()=>{if(alive&&!ready)fail('没有收到 Poly Hub 的连接响应')},12000);
             host.append(child);

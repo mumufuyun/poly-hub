@@ -27,7 +27,7 @@ with TemporaryDirectory(prefix="poly-smoke-") as tmp:
     run(sys.executable,"-B","-m","unittest","discover","-s","tests")
     run("node","tests/verify_plugin.mjs")
     run("node","tests/preview.mjs")
-    for name in ["check_ui.cjs","navigation.cjs","reading.cjs","submission.cjs","references.mjs","locations.mjs"]:
+    for name in ["check_ui.cjs","sidebar.cjs","library.cjs","hot-state.mjs","navigation.cjs","reading.cjs","submission.cjs","references.mjs","locations.mjs"]:
         run("node","tests/"+name)
     run("node","deepseek/tests/independent.mjs")
     seed(home)

@@ -45,13 +45,13 @@ function rows(runs:Run[],inline=false){
 export class Studio{
   private messageMenu=new MessageMenu((mode,point,source)=>this.launch(mode,point,"",source));
   private dialog=byId<HTMLDialogElement>("studio");
-  private open=byId<HTMLButtonElement>("collaborate");
   private draft=byId("continue-form").querySelector("textarea")!;
   private detail?:Detail;
+  private execution=false;
   private startDraft="";
+  private startGoal="";
   private goal="";
   private forms=new Map<Mode,DocumentFragment>();
-  private rememberedId?:number;
   private engine:Engine="codex";
   private state?:Overview;
   private count=16;
@@ -68,7 +68,6 @@ export class Studio{
   private result?:Report;
   private noteId?:number;
   constructor(private hooks:Hooks){
-    this.open.onclick=()=>this.launch("flow");
     byId("studio-results").addEventListener("click",e=>{
       const b=(e.target as Element).closest<HTMLButtonElement>("button");
       if(!b)return;
@@ -76,7 +75,11 @@ export class Studio{
       else this.launch("list","",b.dataset.key);
     });
     this.dialog.addEventListener("cancel",e=>{if(this.pending)e.preventDefault()});
-    this.dialog.addEventListener("close",()=>{this.epoch++;window.clearTimeout(this.timer)});
+    this.dialog.addEventListener("close",()=>{
+      // A close event from the previous conversation can arrive after
+      // the newly selected conversation has already opened its dialog.
+      if(!this.dialog.open){this.epoch++;window.clearTimeout(this.timer)}
+    });
     this.dialog.addEventListener("click",e=>{
       e.stopPropagation();
       const b=(e.target as Element).closest<HTMLButtonElement>("button");
@@ -110,24 +113,32 @@ export class Studio{
     });
   }
   leave(){this.messageMenu.close();this.epoch++;this.detail=undefined;this.dialog.close();window.clearTimeout(this.timer)}
-  render(detail:Detail|undefined,count:number,engine:Engine){
+  get available(){
+    const session=this.detail?.session;
+    return !!session&&!this.execution&&!session.is_sidecar&&session.session_kind!=="feishu";
+  }
+  show(mode:"flow"|"notes"|"list",goal?:string){
+    if(!this.available||this.pending||this.dialog.open)return false;
+    this.launch(mode,"","",undefined,goal);
+    return true;
+  }
+  render(detail:Detail|undefined,count:number,engine:Engine,execution=false){
     this.detail=detail;this.count=count;this.engine=engine;
     this.state=detail?.poly?.studio||detail?.studio;
-    this.open.hidden=!detail||!!detail.session.is_sidecar||detail.session.session_kind==="feishu";
+    this.execution=execution;
     const all=this.state?.runs||[];
-    const parent=this.state?.parent;
-    paint("studio-results",parent||all.length?html`${parent?btn("parent","返回来源会话",parent.root):""}${rows(all.slice(0,2),true)}
-      ${all.length>2?btn("all","全部协作记录"):""}`:html``);
+    const parent=execution?undefined:this.state?.parent;
+    paint("studio-results",parent||all.length?html`${parent?btn("parent","返回来源会话",parent.root):""}${rows(all.slice(0,2),true)}`:html``);
     this.messageMenu.sync();
-    if(this.open.hidden){this.messageMenu.close();return}
+    if(!this.available){this.messageMenu.close();return}
     for(const node of byId("transcript").querySelectorAll<HTMLElement>('[data-anchor]:not([data-anchor=""])')){
       this.messageMenu.attach(node);
     }
   }
-  private launch(mode:Mode,point="",id="",source?:HTMLElement){
+  private launch(mode:Mode,point="",id="",source?:HTMLElement,goal?:string){
     const d=this.detail;
     if(!d)return;
-    this.forms.clear();this.rememberedId=undefined;
+    this.forms.clear();
     this.point=point;
     this.quote="";
     if(point){
@@ -141,16 +152,18 @@ export class Studio{
     }
     this.source={root:d.poly?.root||d.session.key,project_id:d.session.project_id,timeline:!!d.poly,
       version:d.poly?.version,revision:d.revision,limit:this.count};
-    this.startDraft=this.draft.value;this.goal=point?"":this.startDraft;
+    this.startDraft=this.draft.value;
+    this.startGoal=this.goal=point?"":goal??this.startDraft;
     this.mode=mode;
-    const tabs:Mode[]=["flow","parallel","notes","list"];
+    const manual=mode==="flow"||mode==="parallel";
+    const tabs=["flow","parallel"] as const;
     // Quote what was visible. Keep the actual anchor, editable source and
     // server-side conversation prefix independent of the visual excerpt.
     const excerpt=mode==="branch"&&(source?.innerText||this.quote).trim().replace(/\s+/g," ");
-    this.dialog.innerHTML=html`<header><h2 id="studio-title">${point?labels[mode]:"会话协作"}</h2>
+    this.dialog.innerHTML=html`<header><h2 id="studio-title">${manual?"手动编排":labels[mode]}</h2>
       <button class="icon-btn" data-do="close" aria-label="关闭">${icon("close",16)}</button></header>
       ${excerpt&&html`<blockquote>${excerpt.slice(0,180)}${excerpt.length>180?"…":""}</blockquote>`}
-      ${!point&&html`<nav>${tabs.map(k=>btn("tab",labels[k]+(k==="notes"&&this.state?.count?" · "+this.state.count:""),k))}</nav>`}
+      ${manual&&html`<nav>${tabs.map(k=>btn("tab",labels[k],k))}</nav>`}
       <div id="co-body"></div><div id="co-error" role="alert"></div>`.value;
     this.dialog.showModal();
     this.tab(mode,id);
@@ -167,10 +180,7 @@ export class Studio{
     if(kept){
       q("body").replaceChildren(kept);
       this.forms.delete(mode);
-      if(mode==="notes"){
-        this.noteId=this.rememberedId;
-        void this.safe(()=>this.fetchNotes());
-      }else q<HTMLTextAreaElement>("goal").value=this.goal;
+      q<HTMLTextAreaElement>("goal").value=this.goal;
       return;
     }
     if(mode==="list"){
@@ -194,7 +204,7 @@ export class Studio{
         <div id="co-notes"></div>`.value;
       const editor=q<HTMLTextAreaElement>("content");
       editor.value=this.quote.slice(0,2000).replace(/[\ud800-\udbff]$/,"");
-      if(this.point){editor.focus({preventScroll:true});editor.setSelectionRange(0,0);editor.scrollTop=0}
+      editor.focus({preventScroll:true});editor.setSelectionRange(0,0);editor.scrollTop=0;
       void this.safe(()=>this.fetchNotes());
       return;
     }
@@ -211,7 +221,7 @@ export class Studio{
         <label>汇总 <select id="co-summary"><option value="">稍后选择</option>${engineOptions()}</select></label></div>`:""}`}
       <div class="co-work"><select id="co-mode" aria-label="工作区">
         <option value="shared">当前工作目录</option>
-        <option value="empty" ${flow?"":"selected"}>独立空目录</option><option value="copy">独立项目副本</option></select>
+        <option value="empty">独立空目录</option><option value="copy">独立项目副本</option></select>
         <span id="co-path"></span></div>
       <footer>${btn("start",flow?"启动编排":parallel?"并行发送":"创建分支并发送","","primary")}</footer>`.value;
     q<HTMLTextAreaElement>("goal").value=this.goal;
@@ -231,8 +241,8 @@ export class Studio{
   }
   private scope(){
     const folder=this.detail?.session.cwd||"";
-    q("path").textContent=val("mode")==="empty"?"仅带入对话，不复制文件":val("mode")==="copy"?
-      "复制当前文件，改动留在副本中 · "+folder:folder;
+    q("path").textContent=val("mode")==="empty"?"仅带入对话，无法直接修改原项目文件":val("mode")==="copy"?
+      "副本跳过隐藏文件、依赖、密钥和链接 · "+folder:"共享原目录 · "+folder;
   }
   private catalog(engine:Engine){return this.hooks.tool<Catalog>("app_list_models",{engine})}
   private setup(row:HTMLElement,engine:Engine){
@@ -311,15 +321,16 @@ export class Studio{
       const checked=[...this.dialog.querySelectorAll<HTMLInputElement>("input:checked")].map(e=>e.value);
       const summ=document.getElementById("co-summary") as HTMLSelectElement|null;
       const available=data.jobs.filter(j=>j.role==="answer"&&j.status==="done");
-      q("body").innerHTML=html`<h3>${data.prompt}</h3>${data.anchor?html`<blockquote>${data.anchor}</blockquote>`:""}
-        ${data.task?html`<div class="prose">${markdown(data.output||data.result_summary||"")}</div>
+      q("body").innerHTML=html`<div class="row">${btn("records","返回协作记录")}</div>
+        <h3>${data.prompt}</h3>${data.anchor?html`<blockquote>${data.anchor}</blockquote>`:""}
+        ${data.task?html`<div class="prose" data-ref-cwd="${data.workspace}">${markdown(data.output||data.result_summary||"")}</div>
           <div class="row">${btn("trace","查看步骤与执行结果",data.task)}${data.output?btn("quote","引用到输入框",data.job_id):""}</div>
           <details><summary>工作目录</summary><code>${data.workspace}</code></details>`:""}
         <div class="co-grid">${data.jobs.map(j=>html`<article class="co-result ${j.role}"><div class="row">
          ${j.role==="answer"&&j.status==="done"&&data.kind==="parallel"?html`<input type="checkbox" aria-label="选取 ${engines[j.engine]} 的结果" value="${j.id}" ${(!old||!old.jobs.some(x=>x.id===j.id&&x.status==="done")||checked.includes(j.id))&&html`checked`}>`:""}
           ${engineIcon(j.engine,17)}<b>${engines[j.engine]}${j.role==="summary"?" · 汇总":""}</b><small>${jobStates[j.status]}</small></div>
           ${j.model?html`<small>${j.model}</small>`:""}
-          <div class="prose">${markdown(j.output||j.error||"")}</div>
+          <div class="prose" data-ref-cwd="${j.cwd}">${markdown(j.output||j.error||"")}</div>
           <div class="row">${running(j)?btn("stop","停止",j.id):""}${j.sid?btn("visit","进入会话",j.engine+":"+j.sid):""}
             ${j.output?btn("quote","引用到输入框",j.id):""}${btn("job","执行记录",j.id)}</div>
           <details><summary>工作目录</summary><code>${j.cwd}</code></details>
@@ -338,16 +349,14 @@ export class Studio{
   private async action(action:string,id:string){
     q("error").textContent="";
     if(action==="tab"){
-      if(this.mode===id&&!this.result)return;
-      if(document.getElementById("co-goal"))this.goal=val("goal");
-      if(this.mode!=="list"){
-        if(this.mode==="notes")this.rememberedId=this.noteId;
-        const kept=document.createDocumentFragment();
-        kept.append(...q("body").childNodes);
-        this.forms.set(this.mode,kept);
-      }
-      this.tab(id as Mode);return
+      if(this.mode===id||id!=="flow"&&id!=="parallel")return;
+      this.goal=val("goal");
+      const kept=document.createDocumentFragment();
+      kept.append(...q("body").childNodes);
+      this.forms.set(this.mode,kept);
+      this.tab(id);return
     }
+    if(action==="records"){this.tab("list");return}
     if(action==="report"){this.tab("list",id);return}
     if(action==="reload"){await this.report(id);return}
     if(action==="close"){this.dialog.close();return}
@@ -394,7 +403,7 @@ export class Studio{
           steps:mode==="flow"?this.editor!.read():undefined,choices:choices.length?choices:undefined,
           summary:mode==="parallel"?val("summary")||undefined:undefined});
         if(rev!==this.epoch)return;
-        if(mode!=="branch"&&this.startDraft===this.draft.value&&input===this.startDraft.trim()){
+        if(mode!=="branch"&&this.startDraft===this.draft.value&&input===this.startGoal.trim()){
           this.draft.value="";this.draft.dispatchEvent(new Event("input",{bubbles:true}));
         }
         this.dialog.close();await this.hooks.refresh();
@@ -406,9 +415,6 @@ export class Studio{
         if(rev!==this.epoch)return;
         q<HTMLInputElement>("search").value="";
         this.paintNotes(saved);
-        const label=this.dialog.querySelector<HTMLButtonElement>('[data-do="tab"][data-key="notes"]');
-        const count=saved.notes.filter(n=>n.active).length;
-        if(label)label.textContent="长期记忆"+(count?" · "+count:"");
         await this.action("new-note","");
         await this.hooks.refresh();
       }else if(action==="combine"||action==="stop"){

@@ -78,6 +78,78 @@ class Shared(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"隐藏"):
             get()
 
+    def test_linked_native_skips_unread_history_then_main_gets_delta_once(self):
+        self.finish(self.say(),result="待同步到原助手")
+        self.read()
+        raw="  \n\t读取 https://example.feishu.cn/docx/onlyFixture1234  \n"
+        j=self.say("codex",self.root,"native",raw,include=True)
+        self.assertEqual(j["prompt"],raw)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM poly_inputs WHERE job=?",(j["id"],)).fetchone())
+        self.assertEqual(self.finish(j,"first",result="原生回复"),raw)
+        detail=self.read()
+        self.assertEqual(len(detail["events"]),4)
+        self.assertEqual(detail["owner"],"agy:second")
+        sent=self.finish(self.say("codex",self.root,text="继续主线"),"first")
+        self.assertEqual(sent.count("待同步到原助手"),1)
+        self.assertNotIn("原生回复",sent)
+        self.read()
+        self.assertEqual(self.finish(self.say("codex",self.root,text=raw),"first"),raw)
+
+    def test_four_harness_command_arguments_on_native_continuation(self):
+        raw="  \n\t读取 https://example.feishu.cn/docx/onlyFixture1234  \n--more\n "
+        for engine in ("codex","agy","kimi","deepseek"):
+            with self.subTest(engine=engine):
+                sid="original-"+engine
+                self.text[engine+":"+sid]=[]
+                res=bridge.cmd_dispatch(self.db,self.tmp,dict(engine=engine,session_id=sid,
+                    project_id=self.project,cwd=self.tmp,prompt=raw))
+                self.assertTrue(res["ok"],str(res))
+                j=res["job"]
+                self.assertEqual(j["prompt"],raw)
+                args=[]
+                original=worker.build_command
+                def capture(**kw):
+                    cmd,error=original(**kw)
+                    self.assertIsNone(error)
+                    args.extend(cmd)
+                    return [],"end test before launching CLI"
+                with patch.object(worker.ar,"find_session_by_ref",return_value=[]), \
+                     patch.object(worker.ar,"find_bin",return_value="/no/real/cli"), \
+                     patch.object(worker,"host_feishu_material") as prefetch, \
+                     patch.object(worker,"build_command",side_effect=capture):
+                    self.assertEqual(worker.run_job(self.tmp,j["id"]),1)
+                self.assertEqual(args.count(raw),1)
+                self.assertIn(sid,args)
+                prefetch.assert_not_called()
+
+    def test_saved_note_delta_is_delivered_only_after_success_and_never_on_native(self):
+        self.finish(self.say())
+        self.read()
+        def note(content):
+            with self.db:
+                self.db.execute("UPDATE studio_notes SET active=0")
+                if content:
+                    self.db.execute("INSERT INTO studio_notes(root,project,category,content,source,created) VALUES(?,?,?,?,?,?)",
+                        (self.root,self.project,"要求",content,"",hs.now_iso()))
+        def deliver(kind="say",fail=False,include=True):
+            job=self.say("agy","agy:second",kind,"下一步",include=include)
+            text=worker.studio.prepare_prompt(self.db,job,context.for_worker(self.db,job))
+            self.finish(job,fail=fail)
+            self.read()
+            return text
+        note("按日列出")
+        self.assertEqual(deliver("native"),"下一步")
+        self.assertEqual(deliver(include=False),"下一步")
+        self.assertIn("按日列出",deliver(fail=True))
+        self.assertIn("按日列出",deliver())
+        self.assertEqual(deliver(),"下一步")
+        note("改按月列出")
+        self.assertIn("改按月列出",deliver())
+        self.assertEqual(deliver(),"下一步")
+        note(None)
+        self.assertIn("停用",deliver())
+        self.assertEqual(deliver(),"下一步")
+
     def test_mixed(self):
         j=self.say()
         self.assertIn("删除验收",self.finish(j))
@@ -116,12 +188,19 @@ class Shared(unittest.TestCase):
         self.assertNotIn("失败",sent)
     def test_concurrent(self):
         j=self.say()
-        with self.assertRaises(ValueError):self.say()
+        with self.assertRaises(ValueError):self.say(version=0)
+        k=self.say("codex",self.root,text="先做另一件事")
+        busy=poly.send(bridge,self.db,self.tmp,dict(root=self.root,version=2,project_id=self.project,
+            engine="codex",target=self.root,kind="say",prompt="下一轮"))
+        self.assertTrue(busy["busy"])
+        self.finish(k,"first","先返回")
         self.finish(j)
+        self.assertEqual(self.read()["owner"],self.root)
+        self.assertEqual([e["reply"] for e in self.read()["events"][-2:]],["已调整","先返回"])
         with self.assertRaises(ValueError):self.say(version=0)
         self.root="agy:second"
         with self.assertRaises(ValueError):self.say("codex")
-        self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0],1)
+        self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0],2)
     def test_linked(self):
         dest="agy:known";self.text[dest]=[("旧会话隐私","仅本人")]
         with patch.object(bridge,"target_session",return_value=self.tmp):
@@ -145,6 +224,41 @@ class Shared(unittest.TestCase):
         with patch.object(context,"neon",side_effect=OSError):
             b,method=context.render(self.db,"another",rows,True)
             self.assertEqual(method,"compact");self.assertIn("确认3",b)
+    def test_native_picker_availability_keeps_history(self):
+        self.finish(self.say("codex"))
+        other="codex:second"
+        raw=[dict(engine="codex",id=k.split(":")[1],key=k,updated=hs.now_iso(),
+                  updated_epoch=0,live_state="running" if k==other else "idle") for k in (self.root,other)]
+        tree=poly.decorate(self.db,raw)
+        self.assertEqual(tree[0]["busy_natives"],[other])
+        self.assertEqual(len(tree[0]["poly"]["members"]),2)
+        before=self.read()
+        original=bridge.exact_session
+        with patch.object(bridge,"exact_session",lambda e,i,c:dict(original(e,i,c),archived=i=="second")):
+            archived=self.read()
+        self.assertEqual([m["key"] for m in archived["members"] if m.get("unavailable")],[other])
+        self.assertEqual(archived["events"],before["events"])
+        self.assertEqual(self.read()["members"],before["members"])
+        del self.text[other]
+        self.assertIn(other,self.read()["missing"])
+
+    def test_continuation_modes_are_explicit_and_unambiguous(self):
+        self.finish(self.say())
+        self.assertEqual(poly._continuation_target(self.db,self.root,"agy","","auto"),("agy:second","auto"))
+        self.assertEqual(poly._continuation_target(self.db,self.root,"agy","","reuse"),("agy:second","reuse"))
+        self.assertEqual(poly._continuation_target(self.db,self.root,"agy","","new"),("","new"))
+
+        # A second native session for the same assistant makes automatic
+        # reuse ambiguous. The caller must choose a target explicitly.
+        with self.db:
+            self.db.execute("INSERT INTO poly_members(native,root,label,linked,cursor) VALUES(?,?,?,?,?)",
+                            ("agy:third",self.root,"另一个会话",1,"[]"))
+        with self.assertRaisesRegex(ValueError,"多条原生会话"):
+            poly._continuation_target(self.db,self.root,"agy","","reuse")
+        self.assertEqual(poly._continuation_target(self.db,self.root,"agy","agy:second","auto"),("agy:second","auto"))
+        with self.assertRaisesRegex(ValueError,"新建模式"):
+            poly._continuation_target(self.db,self.root,"agy","agy:second","new")
+
     def test_root_hidden_and_dedup(self):
         self.finish(self.say())
         def slot(k):

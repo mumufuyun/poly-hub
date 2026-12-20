@@ -11,6 +11,9 @@ MAX_READ = 12 * 1024 * 1024
 MAX_TEXT = 48000
 MAX_TOTAL = 200000
 TAIL_BYTES = 96 * 1024
+MAX_TRACE = 160
+MAX_TRACE_TEXT = 12000
+MAX_TRACE_RECORD = 160000
 _BROKEN_UNICODE = re.compile(r"[\ud800-\udfff]")
 
 # Some Codex tool results and reasoning records span megabytes. Only use
@@ -90,7 +93,7 @@ def visible_text(value):
 def clean(value, role="user"):
     text = visible_text(value).strip()
     if role == "user":
-        request = re.match(r"^<USER_REQUEST>([\s\S]*?)</USER_REQUEST>(?=\s*(?:<ADDITIONAL_METADATA>|$))", text)
+        request = re.match(r"^<USER_REQUEST>([\s\S]*?)</USER_REQUEST>(?=\s*(?:<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|$))", text)
         if request:
             text = request[1].strip()
         # Remove injected blocks only at message boundaries. Literal JSON, dates,
@@ -196,6 +199,174 @@ def read_page(session, count):
         turns, model, tools, page, expand = _window(session, count, budget)
         if not expand or budget == MAX_READ:
             return turns, model, tools, page
+
+
+def _trace_text(value, limit=MAX_TRACE_TEXT):
+    """Keep public execution evidence bounded and safe for JSON transport."""
+    # Tool arguments and results are often structured objects.  Passing them
+    # through ``clean`` directly would silently turn them into an empty string,
+    # which made the trace look incomplete even though the native log had the
+    # data.  Preserve a readable JSON representation while retaining the same
+    # size bound as plain text.
+    if isinstance(value, (dict, list)):
+        try:
+            value = json.dumps(value, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError, RecursionError):
+            value = str(value)
+    text=clean(value, "assistant")
+    if len(text)>limit:
+        return text[:limit]+"\n\n〔执行内容过长，已截断；原生会话仍保留完整结果〕"
+    return text
+
+
+def _trace(kind, *, name="", text="", input_value="", output="", status="", path="", at="", source=""):
+    row={"kind":kind}
+    for key,value in (("name",name),("text",text),("input",input_value),("output",output),
+                      ("status",status),("path",path),("at",at),("source",source)):
+        if value not in (None, "", [], {}):
+            if key in ("text","input","output"):
+                value=_trace_text(value)
+            row[key]=value
+    return row
+
+
+def _codex_trace(item):
+    p=_object(item.get("payload"))
+    kind=str(item.get("type") or "")
+    sub=str(p.get("type") or "")
+    at=item.get("timestamp") or p.get("timestamp") or ""
+    source="codex"
+    if kind=="response_item" and (sub in ("function_call","custom_tool_call") or
+                                   sub.endswith("_call")):
+        return _trace("tool_call",name=_string(p.get("name")),
+                      input_value=p.get("arguments") or p.get("input") or p.get("args"),at=at,source=source)
+    if kind=="response_item" and (sub in ("function_call_output","custom_tool_call_output","tool_result") or
+                                   sub.endswith("_call_output")):
+        return _trace("tool_result",name=_string(p.get("name") or p.get("call_id")),
+                      output=p.get("output") or p.get("result") or p.get("text"),
+                      status=_string(p.get("status") or "completed"),at=at,source=source)
+    if kind=="response_item" and sub=="reasoning":
+        # Codex can store encrypted reasoning alongside a public summary. Never
+        # expose encrypted/internal analysis, only the public summary field.
+        summary=p.get("summary") or p.get("text") or p.get("content")
+        if summary:return _trace("reasoning",text=summary,at=at,source=source)
+    if kind=="response_item" and sub in ("file_change","file_change_output"):
+        return _trace("file_change",path=p.get("path") or p.get("file"),
+                      output=p.get("diff") or p.get("output") or p.get("text"),
+                      status=_string(p.get("status") or "completed"),at=at,source=source)
+    if kind=="event_msg" and (sub in ("error","warning","turn_aborted","task_failed") or
+                               "permission" in sub.lower() or "approval" in sub.lower()):
+        message=p.get("message") or p.get("error") or p.get("reason") or sub
+        return _trace("permission" if "permission" in sub.lower() or "approval" in sub.lower()
+                      else "error" if sub in ("error","task_failed") else "status",
+                      text=message,status=sub,at=at,source=source)
+    if kind=="event_msg" and sub in ("task_started","task_complete","turn_started","turn_completed"):
+        return _trace("status",text=sub,status=sub,at=at,source=source)
+    return None
+
+
+def _agy_trace(item):
+    typ=str(item.get("type") or "")
+    at=item.get("created_at") or item.get("timestamp") or ""
+    if typ=="PLANNER_RESPONSE":
+        calls=_array(item.get("tool_calls"))
+        out=[]
+        for call in calls:
+            if isinstance(call,dict):
+                out.append(_trace("tool_call",name=_string(call.get("name")),
+                                  input_value=call.get("arguments") or call.get("input") or call.get("args"),
+                                  at=at,source="agy"))
+        return out
+    if typ=="ERROR_MESSAGE":
+        message=item.get("error") or item.get("content")
+        kind="permission" if "permission" in str(message).lower() or "授权" in str(message) else "error"
+        return [_trace(kind,text=message,status="error",at=at,source="agy")]
+    if typ=="GENERIC":
+        content=item.get("content") or item.get("text")
+        if content:return [_trace("tool_result",output=content,status=_string(item.get("status") or "done"),at=at,source="agy")]
+    return []
+
+
+def _kimi_trace(item):
+    typ=str(item.get("type") or "")
+    at=item.get("created_at") or item.get("timestamp") or ""
+    msg=_object(item.get("message"))
+    if typ=="agent.message.appended":msg=_object(msg.get("message") or msg)
+    calls=_array(msg.get("toolCalls"))
+    out=[]
+    for call in calls:
+        if isinstance(call,dict):
+            out.append(_trace("tool_call",name=_string(call.get("name")),
+                              input_value=call.get("arguments") or call.get("input") or call.get("args"),
+                              at=at,source="kimi"))
+    event=_object(item.get("event"))
+    if typ=="context.append_loop_event":
+        if event.get("type")=="tool.call":
+            out.append(_trace("tool_call",name=_string(event.get("name")),
+                              input_value=event.get("arguments") or event.get("input") or event.get("args"),
+                              at=at,source="kimi"))
+        elif event.get("type") in ("tool.result","tool_result"):
+            out.append(_trace("tool_result",name=_string(event.get("name")),
+                              output=event.get("output") or event.get("result") or event.get("text"),
+                              status=_string(event.get("status") or "completed"),at=at,source="kimi"))
+    if msg.get("role")=="tool":
+        out.append(_trace("tool_result",name=_string(msg.get("name") or msg.get("toolName")),
+                          output=msg.get("content") or msg.get("result") or msg.get("output"),
+                          status=_string(msg.get("status") or "completed"),at=at,source="kimi"))
+    return out
+
+
+def trace_page(session, limit=MAX_TRACE, budget=MAX_READ):
+    """Return public execution evidence without replacing native messages.
+
+    This is deliberately a separate projection from ``read_page``. The normal
+    transcript stays fast and backward compatible, while an expanded step can
+    request tool results and public reasoning on demand.
+    """
+    limit=max(1,min(int(limit or MAX_TRACE),MAX_TRACE))
+    engine=session.get("engine") or ""
+    rows=[]
+    if engine=="codex":
+        path=Path(session.get("rollout_path") or "")
+        for line in read_events(path,budget):
+            # Avoid decoding giant tool output records just to show a trace.
+            # The native log remains the source of truth for the full result.
+            yield_line=True
+            try:
+                if len(json.dumps(line,ensure_ascii=False))>MAX_TRACE_RECORD:yield_line=False
+            except (TypeError,ValueError):yield_line=False
+            if yield_line:
+                item=_codex_trace(line)
+                if item:rows.append(item)
+    elif engine=="agy":
+        for store,root in ar.AGY_STORES:
+            if session.get("store") in ("agy-app","agy-cli") and store!=session.get("store"):continue
+            path=Path(root)/"brain"/session["id"] / ".system_generated" / "logs" / "transcript.jsonl"
+            for item in read_events(path,budget):rows.extend(_agy_trace(item))
+            break
+    elif engine=="kimi" and session.get("session_dir"):
+        path=Path(session["session_dir"])/"agents/main/wire.jsonl"
+        for item in read_events(path,budget):rows.extend(_kimi_trace(item))
+    elif engine=="deepseek" and session.get("cache_path"):
+        for turn in _deepseek_turns(session["cache_path"]):
+            # DeepSeek's ``thinking`` field is private chain-of-thought. Only
+            # provider-labelled public reasoning summaries may be shown.
+            for key in ("reasoning_summary","public_reasoning","toolCalls","tool_calls","steps","events"):
+                value=turn.get(key)
+                if not value:continue
+                if key in ("reasoning_summary","public_reasoning"):
+                    rows.append(_trace("reasoning",text=value,source="deepseek"))
+                elif isinstance(value,list):
+                    for item in value:
+                        if isinstance(item,dict):
+                            rows.append(_trace("tool_call" if "call" in key.lower() or "tool" in key.lower() else "status",
+                                               name=item.get("name"),input_value=item.get("input") or item.get("arguments"),
+                                               output=item.get("output") or item.get("result"),source="deepseek"))
+    # Keep the latest trace in normal chronological order and expose whether
+    # pagination omitted older evidence.
+    rows=[r for r in rows if r.get("kind")]
+    more=len(rows)>limit
+    return rows[-limit:], {"more":more,"limited":more,"total":len(rows)}
 
 
 def _window(session, count, budget):

@@ -2,7 +2,7 @@ import { directoryEditor } from "./controls";
 import {forkLink} from "./forks";
 import { badge, html, icon, iconButton, markdown } from "./markup";
 import {
-  PERSONAL, promptText, relative, ROOT, shortNames, stages, taxonomy, roles,
+  engineIds, engines, type HarnessProjects, PERSONAL, promptText, relative, ROOT, shortNames, stages, taxonomy, roles,
   type Dashboard, type Engine, type Project, type Task, type Step,
 } from "./model";
 import { engineOptions, projectOptions } from "./views";
@@ -53,9 +53,9 @@ export function taskRecords(data: Dashboard, scoped: Task[], paged=false) {
 export function documents(data: Dashboard, scope: string) {
   const h = data.handoff;
   const source = data.projects.find(p => p.id === ROOT) || data.projects[0];
-  return html`<article class="doc">
+  return html`<article class="doc" data-ref-cwd="${h.path?.replace(/\/\.agent-context\/HANDOFF\.md$/i,"")}">
     <header><h2>${icon("handoff", 18)}HANDOFF.md</h2>
-      ${h.path && html`<button class="outlined" data-action="open-file">${icon("side")}在侧栏打开 HANDOFF.md</button>`}</header>
+      ${h.path && html`<button class="outlined" data-action="open-file">${icon("side")}打开文件</button>`}</header>
     ${scope === "all" && source && html`<span class="project-tag">${source.name}</span>`}
     ${h.path && html`<div class="path">${h.path}</div>`}
     ${h.handoff_md ? markdown(h.handoff_md) : html`<p>暂无可读取的交接单</p>`}
@@ -115,14 +115,92 @@ export function rerouteForm(task:Task) {
   </form>`;
 }
 
+const scopes = ["all",...engineIds] as const;
+type Scope = typeof scopes[number];
+const scopeLabels = {all:"全部助手",...engines};
+const hints = {
+  all:"跨助手归类，每行一个项目名",
+  codex:"Codex 项目名，每行一个",
+  agy:"每行一个项目名，首行用于新建会话",
+  kimi:"工作目录末级名称，每行一个",
+  deepseek:"工作目录末级名称，每行一个"
+};
+
+function bindingRow(scope:Scope, names:string[]=[]){
+  return html`<div class="harness-binding">
+    <select aria-label="适用助手">${scopes.map(k=>html`<option value="${k}" ${scope===k&&"selected"}>${scopeLabels[k]}</option>`)}</select>
+    <textarea aria-label="${scopeLabels[scope]}项目名" rows="${Math.min(4,Math.max(names.length,2))}"
+      placeholder="${hints[scope]}" title="${hints[scope]}">${names.join("\n")}</textarea>
+    ${iconButton("remove-binding","移除这组项目名","close")}
+  </div>`;
+}
+
+function projectBindings(p?:Project){
+  const rules:HarnessProjects=p?.harness_projects??{agy:p?.agy_projects,codex:p?.codex_projects};
+  const used=scopes.filter(k=>rules[k]?.length);
+  return html`<section id="harness-projects" aria-labelledby="bindings-label">
+    <div class="row"><span id="bindings-label">Harness 项目名（选填）</span>
+      <button type="button" data-action="add-binding">${icon("plus",14)}添加助手</button>
+    </div>
+    <div class="binding-rows">${used.length?used.map(k=>bindingRow(k,rules[k])):bindingRow("all")}</div>
+  </section>`;
+}
+
+export function setupBindings(form:HTMLElement){
+  const rows=form.querySelector<HTMLElement>(".binding-rows")!;
+  const add=form.querySelector<HTMLButtonElement>('[data-action="add-binding"]')!;
+  const selects=()=>[...rows.querySelectorAll("select")];
+  const unused=()=>scopes.filter(k=>!selects().some(select=>select.value===k));
+  const sync=()=>{
+    const free=unused();
+    add.hidden=!free.length;
+    for(const select of selects()){
+      const scope=select.value as Scope;
+      for(const option of select.options)option.disabled=option.value!==scope&&!free.includes(option.value as Scope);
+      const row=select.parentElement!;
+      const names=row.querySelector("textarea")!;
+      names.placeholder=names.title=hints[scope];
+      names.setAttribute("aria-label",scopeLabels[scope]+"项目名");
+      row.querySelector("button")!.hidden=rows.childElementCount===1;
+    }
+  };
+  add.onclick=()=>{
+    const next=unused()[0];
+    if(!next)return;
+    rows.insertAdjacentHTML("beforeend",bindingRow(next).value);
+    sync();
+    selects().at(-1)?.focus();
+  };
+  rows.onchange=sync;
+  rows.onclick=event=>{
+    const remove=(event.target as Element).closest('[data-action="remove-binding"]');
+    if(!remove||rows.childElementCount===1)return;
+    remove.closest(".harness-binding")?.remove();
+    sync();
+    add.focus();
+  };
+  sync();
+}
+
+export function projectBindingsPayload(form:HTMLFormElement){
+  const bindings:HarnessProjects={};
+  for(const key of scopes)bindings[key]=[];
+  for(const row of form.querySelectorAll(".harness-binding")){
+    const scope=row.querySelector("select")!.value as Scope;
+    const names=row.querySelector("textarea")!.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    bindings[scope]=[...new Set(names)];
+  }
+  // The pinned 2.0.2 sidebar accepts a string array. The active handler
+  // decodes this envelope before saving the individual assistant settings.
+  return ["@poly/harness-projects/v1",JSON.stringify(bindings)];
+}
+
 export function projectForm(projects: Project[], scope: string, createSpace: boolean, p?: Project) {
   const { groups } = taxonomy(projects);
   const parent = p ? p.parent_id : groups.find(g => g.id === scope)?.id ||
     projects.find(item => item.id === scope)?.parent_id || ROOT;
   const protect = p?.id === ROOT || p?.id === PERSONAL;
   const group = p ? p.kind === "group" : createSpace || !groups.length;
-  const rules = (name: "cwds" | "keywords" | "agy_projects", label: string, placeholder: string) =>
-    html`<label>${label}<textarea rows="2" name="${name}" placeholder="${placeholder}">${p?.[name]?.join("\n")}</textarea></label>`;
   return html`<form id="modal-project-form">
     ${modalHead(p ? (group ? "空间设置" : "项目设置") : (group ? "新建空间" : "新建项目"))}
     <div class="fields">
@@ -137,7 +215,8 @@ export function projectForm(projects: Project[], scope: string, createSpace: boo
     <label>名称<input required autofocus name="name" value="${p?.name}"></label>
     <label>描述<input name="description" value="${p?.description}" placeholder="范围与用途"></label>
     ${directoryEditor("project-folders", p?.cwds)}
-    <div class="fields">${rules("keywords", "关键词", "换行或逗号分隔")}${rules("agy_projects", "Antigravity 项目名", "每行一个项目")}</div>
+    <label>关键词<textarea rows="1" name="keywords" placeholder="换行或逗号分隔">${p?.keywords?.join("\n")}</textarea></label>
+    ${projectBindings(p)}
     <details class="document-settings"><summary>项目交接单</summary>
       <label>文件路径<input name="handoff_path" value="${p?.handoff_path}" placeholder="默认查找 .agent-context/HANDOFF.md"></label>
       ${p && html`<button type="button" data-action="project-context" data-id="${p.id}">${icon("handoff",15)}查看已保存的交接单</button>`}

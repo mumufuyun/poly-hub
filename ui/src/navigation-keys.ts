@@ -10,7 +10,7 @@ export function focusItem(item?: HTMLElement|null) {
 export function navigate(event:KeyboardEvent, expand:(id:string)=>void) {
   const target=event.target;
   if(!(target instanceof HTMLButtonElement))return false;
-  const grid=target.closest("#engines");
+  const grid=target.closest("#engines,#session-kinds");
   const tree=target.closest("#tree");
   if(!grid && (!tree || target.closest(".node-actions,.session-more")))return false;
   const key=event.key;

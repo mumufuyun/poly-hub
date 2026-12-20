@@ -10,10 +10,14 @@ let release;
 const dom = new JSDOM(readFileSync("preview.html","utf8"),{
   virtualConsole:vc,runScripts:"dangerously",pretendToBeVisual:true,
   beforeParse(w) {
-    Object.assign(w,{TextDecoder,TextEncoder,structuredClone,matchMedia:()=>({matches:false,addEventListener(){}}),
-      calls:[], waitForModels:{agy:new Promise(r=>{release=r})}});
+    Object.assign(w,{TextDecoder,TextEncoder,structuredClone,matchMedia:()=>({matches:false,addEventListener(){},removeEventListener(){}}),
+      previewGroups:["@native","@native/project/group-workspace","@native/project/inbox","@native/project/demo-team"],calls:[], waitForModels:{agy:new Promise(r=>{release=r})}});
+    w.previewInputs=["once","turn","session","policy","ask"].map((scope,i)=>({
+      question:"本地测试 "+i,scope,kind:scope==="ask"?"ask":"confirm",engine:"codex",id:"demo"+i,token:"t"+i,
+      session:"test",cwd:"/fixture",detail:"test "+i,options:["按日","按月"],step:2
+    }));
     Object.assign(w.HTMLDialogElement.prototype,{
-      showModal(){this.setAttribute("open","")}, close(){this.removeAttribute("open")}
+      show(){this.setAttribute("open","")}, showModal(){this.setAttribute("open","")}, close(){this.removeAttribute("open")}
     });
   }
 });
@@ -22,11 +26,76 @@ const $=s=>{let n=d.querySelector(s);assert.ok(n,s+" missing "+failures.join(" "
 const click=async s=>{$(s).click();await tick()};
 const change=async(s,v)=>{let n=$(s);n.value=v;assert.equal(n.value,v,s);n.dispatchEvent(new w.Event("change",{bubbles:true}));await tick()};
 const last=name=>w.calls.filter(c=>c.name===name).at(-1).a;
+const manualFlow=async()=>{
+ assert.equal($('#workflow').hidden,true);
+ await click('#ask-new');
+ assert.equal($('#mention-list').hidden,false);
+ assert.equal($('#mention-list #manual-flow').textContent.trim(),"手动编排");
+ await click('#manual-flow');
+ assert.equal($('#mention-list').hidden,true);
+ assert.equal($('#workflow').hidden,false);
+};
 const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]';
 (async()=>{
  await tick();
+ // The demo team is outside the initially open project. Restore
+ // its legacy preference without creating another copy of the project.
+ const restoredScope='#tree [data-action="scope"][data-id="demo-team"]';
+ assert.equal(d.querySelectorAll(restoredScope).length,1);
+ assert.equal($(restoredScope).getAttribute("aria-expanded"),"true");
+ assert.equal(d.querySelector('#tree [data-action=native-group],#tree [data-id^="@native"]'),null);
+ assert.equal(d.querySelectorAll('#tree .project-tree').length,1);
+ assert.ok(!w.calls.some(c=>c.name==="app_dispatch"),"restoring folds does not write");
+ for(const [i,label] of ["确认这一次","允许本轮","允许本次会话","同意修改规则","提交回答"].entries()){
+   await click('#pending-native [data-id=demo'+i+']');
+   assert.equal($('#native-decision [data-yes]').textContent,label);
+   if(i===4){
+     await click('#native-decision [data-yes]');
+     assert.equal($('#native-decision [role=alert]').textContent,"请先回答问题");
+     await click('#native-decision [data-choice="0"]');
+   }
+   const deny=i===3;
+   await click('#native-decision '+(deny?'[data-no]':'[data-yes]'));
+   assert.deepEqual(JSON.parse(last("app_dispatch").session_id),{action:"answer_native",job:"demo"+i,token:"t"+i,
+     choice:deny?"no":"yes",text:i===4?"按日":""});
+ }
+ assert.ok($("#pending-native").hidden);
+ const previousProject=$('#new-project').value;
+ for(const open of [false,true]){
+   await click(restoredScope);
+   assert.equal($(restoredScope).getAttribute("aria-expanded"),String(open));
+   assert.deepEqual(JSON.parse(last("app_dispatch").session_id),
+     {action:"native-fold",group:"@native/project/demo-team",open});
+ }
+ await change('#new-project',previousProject);
+ w.calls.length=0;
+ console.log("PASS question, per-action, turn, session, policy decisions and exact response bindings");
+ assert.equal($(model).value,"");
+ assert.equal($(effort).value,"");
+ await change(model,"demo-codex-a");
  assert.equal($(model).value,"demo-codex-a");
  assert.equal($(effort).value,"xhigh");
+ {
+   const input=$(model), old=input.value;
+   // Give the anchor layout in jsdom. Real positioning is checked in the iframe.
+   input.getClientRects=()=>[{top:20}];
+   input.getBoundingClientRect=()=>({left:30,top:20,right:110,bottom:50});
+   const press=key=>d.activeElement.dispatchEvent(new w.KeyboardEvent("keydown",{key,bubbles:true,cancelable:true}));
+   await click(model);
+   assert.equal($('#choice-menu').dataset.kind,"model");
+   assert.equal(d.querySelectorAll('#choice-menu [aria-selected=true]').length,1);
+   press("End");press("Escape");
+   assert.equal(input.value,old);
+   assert.equal(d.activeElement,input);
+   assert.ok(!d.querySelector('#choice-menu'));
+   await click(model);press("End");press("Enter");
+   assert.equal(input.selectedIndex,input.options.length-1);
+   await click(model);press("Home");press("Enter");
+   assert.equal(input.value,"");
+   await change(model,old);
+   delete input.getClientRects;
+   delete input.getBoundingClientRect;
+ }
  await change(effort,"persistent");
  await change(model,"demo-codex-b");
  assert.ok(![...$(effort).options].some(o=>o.value==="persistent"));
@@ -34,7 +103,8 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  await change("#new-engine","kimi");
  release();
  await tick();
- assert.equal($(model).value,"demo-kimi");
+ assert.equal($(model).value,"");
+ await change(model,"demo-kimi");
  assert.equal($(effort).disabled,true);
  await change("#new-engine","deepseek");
  assert.ok($(model).disabled && $(effort).disabled);
@@ -75,7 +145,7 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  await change('#record-scope','all');
  assert.ok(!d.querySelector('.lane.review,[name=require_review],[data-action=done]'));
  assert.ok(!d.body.textContent.includes("待验收"));
- assert.ok($('.lane.done').textContent.includes("已完成"));
+ assert.ok($('.lane.done').textContent.includes("已结束"));
  assert.ok(!d.querySelector('[data-action=transfer-task],#single-task,#recent-work,.switcher,#modal-handoff-form,#attach-result'));
  assert.ok($('#maintenance').contains($('#show-records')));
  assert.equal($('#drawer-title').textContent,"执行记录");
@@ -86,12 +156,29 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  await click('[data-action=edit-project][data-id="inbox"]');
  assert.ok(!d.querySelector('#modal input[type="color"], #modal [name="color"]'));
  assert.equal(d.querySelectorAll('.swatch').length,0);
+ assert.equal($("#bindings-label").textContent,"Harness 项目名（选填）");
+ assert.equal($(".harness-binding select").value,"all");
+ await change(".harness-binding select","codex");
+ $(".harness-binding textarea").value=" Project One\nProject One\nProject Two";
+ await click("[data-action=add-binding]");
+ await change(".harness-binding:last-child select","agy");
+ assert.match($(".harness-binding:last-child textarea").placeholder,/首行/);
+ $(".harness-binding:last-child textarea").value="A";
  w.testFolders=["/A/B","/C/D"];
  await click('#modal [data-action=pick]');
  await click('#modal [data-action=remove-folder]');
  await click('#modal [type=submit]');
  assert.equal(last("app_upsert_project").cwds.length,3);
  assert.equal(last("app_upsert_project").color,undefined);
+ const bindingPayload=last("app_upsert_project").agy_projects;
+ assert.equal(bindingPayload[0],"@poly/harness-projects/v1");
+ assert.deepEqual(JSON.parse(bindingPayload[1]),{all:[],codex:["Project One","Project Two"],agy:["A"],kimi:[],deepseek:[]});
+ await click('[data-action=edit-project][data-id="inbox"]');
+ assert.equal($(".harness-binding textarea").value,"Project One\nProject Two");
+ await click('.harness-binding [data-action="remove-binding"]');
+ assert.equal($(".harness-binding select").value,"agy");
+ await click('#modal [data-action=close-modal]');
+ console.log("PASS harness project form, scoped alias round-trip, deduplication and removal");
  await click('[data-action=cwd]');
  await click('#new-folders [data-action=pick]');
  const readsBeforeSwitch=w.calls.filter(c=>c.name==="app_get_dashboard").length;
@@ -100,7 +187,42 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.equal(d.querySelectorAll('#new-folders [data-path]').length,0);
  console.log("PASS project directory settings, stale directory clearing");
  await click('[data-action=session][data-id="codex:codex"]');
- assert.equal($('#continue-form [name=reasoning_effort]').value,'high');
+ {
+  const app=w.previewApp,original=app.callServerTool,caps=app.getHostCapabilities;
+  const calls=[],opens=[],ref=d.createElement("a");
+  ref.dataset.reference="a b.md";$("#stream").append(ref);
+  app.callServerTool=async msg=>{
+   if(msg.name!=="app_open_reference")return original.call(app,msg);
+   const {target}=msg.arguments;
+   calls.push(target);
+   return {structuredContent:target.startsWith("poly-hub:resolve/")?
+     {mode:"host",path:"/project/a b.md",uri:"file:///project/a%20b.md"}:
+     {mode:"panel",kind:"markdown",name:"a b.md",data:"# Preview\nText"}};
+  };
+  app.request=async request=>{opens.push(request);return {}};
+  app.getHostCapabilities=()=>({experimental:{"openai/files":{}}});
+  ref.click();ref.click();await tick();
+  assert.equal(opens.length,1);
+  assert.equal(opens[0].method,"openai/files/open");assert.equal(opens[0].params.path,"/project/a b.md");
+  app.getHostCapabilities=caps;
+  app.getHostVersion=()=>({name:"Antigravity"});
+  ref.click();await tick();
+  assert.equal(opens[1].method,"com.google.antigravity/toggle-aux-pane");
+  assert.equal(opens[1].params.uri,"file:///project/a%20b.md");
+  app.request=async()=>({cancelled:true});
+  ref.click();await tick();
+  assert.equal(calls.length,3);assert.ok(!d.querySelector("#file-preview"));
+  app.request=async()=>{throw {code:-32601}};
+  ref.click();await tick();
+  assert.equal(calls.length,5);assert.match($("#file-preview").textContent,/Preview/);
+  await click(".file-close");
+  assert.ok(!d.querySelector("#file-preview"));
+  assert.ok(calls.every(x=>x.startsWith("poly-hub:")));
+  ref.remove();app.callServerTool=original;delete app.request;delete app.getHostVersion;
+  console.log("PASS host routing, cancellation, duplicate guard and in-panel fallback");
+ }
+ assert.equal($('#continue-form [name=reasoning_effort]').value,'','resume inherits native effort');
+ assert.equal($('#continue-form [name=model]').value,'','resume inherits native model');
  for(const n of ["model","reasoning_effort"])assert.ok(!$(`#continue-form [name=${n}]`).closest("details,[hidden]"));
  assert.equal(d.querySelectorAll("#transcript .user").length,2);
  assert.equal(d.querySelectorAll("#transcript table").length,1);
@@ -121,34 +243,99 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.equal($('#reply-engine').value,'agy');
  assert.ok(!$('#route-tools').hidden && $('#reply-settings').open);
  assert.equal($('#reply-target').value,'');
+ assert.ok($('#reply-target-field').hidden);
+ assert.equal($('#reply-target-label').textContent,'Antigravity 原生会话');
+ assert.equal($('#reply-target').selectedOptions[0].label,'新建原生会话');
+ assert.ok(!$('#share-context').parentElement.hidden && $('#share-context').checked);
  await click('#reply-settings summary');
  assert.equal($('#reply-settings').open,false);
  await change('#continue-form [name=model]','demo-agy-c');
  await change('#continue-form [name=reasoning_effort]','xhigh');
  await click('#send');
+ assert.equal($('#import-count').value,'3');
+ const attach=$('#confirm');
+ attach.returnValue='cancel';attach.close();attach.dispatchEvent(new w.Event('close'));await tick();
+ assert.equal(draft.value,"下一步");
+ assert.ok(!w.calls.some(c=>c.name==='app_poly_send'));
+ await click('#send');
+ attach.returnValue='ok';attach.close();attach.dispatchEvent(new w.Event('close'));await tick();
  assert.equal(last('app_poly_send').model,"demo-agy-c-xhigh");
  assert.equal(last('app_poly_send').reasoning_effort,"xhigh");
  assert.equal(last('app_poly_send').kind,"say");
+ assert.equal(last('app_poly_send').include,true);
  assert.equal($('#reply-engine').value,'agy');
  assert.equal($('#transcript .poly-answer:last-child').textContent.includes('Antigravity'),true);
  await click('[data-action=poly-fold]');
  await click('.poly-children [data-id="codex:codex"]');
  await change('#continue-form [name=model]','demo-codex-b');
  await change('#continue-form [name=reasoning_effort]','low');
- draft.value="原会话续跑";await click('#send');
+ const literal="  \n\t原会话续跑  \n";
+ draft.value=literal;await click('#send');
+ assert.equal(last('app_poly_send').prompt,literal);
  assert.equal(last('app_poly_send').model,"demo-codex-b");
  assert.equal(last('app_poly_send').reasoning_effort,"low");
  assert.equal(last('app_poly_send').target,"codex:codex");
  assert.equal(last('app_poly_send').kind,"native");
+ assert.equal(last('app_poly_send').include,false);
  await click('#back-poly');
  assert.equal($('#reply-engine').value,'agy');
  assert.ok($('#transcript details.native-turns').textContent.includes('原会话续跑'));
+ {
+   // A Codex and an Antigravity conversation count as one per assistant.
+   const input=$('#reply-target'),field=$('#reply-target-field');
+   assert.ok(field.hidden && input.value.startsWith("agy:"));
+   const first=input.value;
+   const app=w.previewApp,original=app.callServerTool;
+   let missing=false,archived=false;
+   app.callServerTool=async msg=>{
+     const res=await original.call(app,msg);
+     if(msg.name!=="app_poly_detail")return res;
+     const poly=structuredClone(res.structuredContent.poly);
+     poly.members.push({key:"agy:alt",engine:"agy",last:0,label:"复核",ack:0,unavailable:archived},
+       {key:"agy:poly-"+"0".repeat(32),engine:"agy",last:0,label:"主会话",ack:0});
+     poly.missing=missing?["agy:alt"]:[];
+     return {structuredContent:{...res.structuredContent,poly}};
+   };
+   await click('[data-action=refresh]');
+   assert.ok(!field.hidden);
+   assert.equal(input.value,first);
+   await change('#reply-target',"agy:alt");
+   draft.value="待发的草稿";
+   missing=true;
+   await click('[data-action=refresh]');
+   assert.ok(field.hidden);
+   assert.equal(input.value,"__missing__");
+   const sends=w.calls.filter(c=>c.name==="app_poly_send").length;
+   await click('#send');
+   assert.equal(w.calls.filter(c=>c.name==="app_poly_send").length,sends);
+   assert.equal(draft.value,"待发的草稿");
+   await click('#assistant-options button[data-engine=agy]');
+   assert.equal(input.value,first);
+   archived=true;missing=false;
+   await click('[data-action=refresh]');assert.ok(field.hidden);
+   archived=false;
+   await click('[data-action=refresh]');assert.ok(!field.hidden);
+   await click('#assistant-options button[data-engine=codex]');
+   assert.ok(field.hidden);
+   assert.equal(input.value,"codex:codex");
+   assert.ok(!$('#share-context').parentElement.hidden);
+   await click('#assistant-options button[data-engine=agy]');
+   assert.ok(!field.hidden);
+   assert.equal(draft.value,"待发的草稿");
+   app.callServerTool=original;
+   draft.value="";
+   await click('[data-action=refresh]');assert.ok(field.hidden);
+   console.log("PASS picker scoped to same assistant, missing, archived, virtual, stale choice and draft");
+ }
  await click('#ask-once');
  await click('#mention-list [data-id="codex"]');
  assert.equal($('#reply-engine').value,'agy');
  assert.equal($('#reply-engine').disabled,false);
  assert.ok($('#continue-form .at-chips').textContent.includes('Codex'));
  assert.ok(draft.value.includes("@Codex"));
+ const unmarked=draft.value;
+ await change('#continue-form .at-route','[续用:codex]');
+ assert.equal(draft.value,unmarked);
  const lead=$('#continue-form [name=model]').value;
  await click('#at-config');
  await change('.at-agent[data-engine=codex] [name=model]','demo-codex-b');
@@ -156,18 +343,109 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  await click('#at-save');
  assert.equal($('#continue-form [name=model]').value,lead);
  draft.value+="核对原文，再请 @Kimi 和 @Codex 复查";await click('#send');
+ assert.ok(last('app_mention_send').prompt.includes('@Codex[续用:codex]'));
  assert.equal(last('app_mention_send').engine,'agy');
+ assert.equal(last('app_mention_send').include,true);
  assert.equal(last('app_mention_send').invited.join(','),'codex,kimi,codex');
  assert.equal($('#reply-engine').value,'agy');
  assert.equal(d.querySelectorAll('.at-progress section').length,3);
  assert.ok($('.at-progress').textContent.includes('demo-codex-b low'));
+ {
+   const selected=()=>$('.session[aria-current=true]').dataset.id;
+   const root=selected();
+   const worker=$('.at-row[data-action=at-visit]').dataset.id;
+   assert.ok(!d.querySelector('.session[data-id="'+worker+'"]'));
+   $('.at-progress').open=true;
+   draft.value="未发的主对话草稿";
+   await click('.at-row[data-action=at-visit]');
+   assert.equal(selected(),root);
+   assert.equal($('#back-poly').hidden,false);
+   assert.equal($('#reply-engine').disabled,true);
+   assert.equal(draft.value,"");
+   draft.value="继续本步";await click('#send');
+   assert.equal(last('app_dispatch').session_id,worker.slice(worker.indexOf(":")+1));
+   assert.equal(last('app_dispatch').engine,"codex");
+   draft.value="本步单独的草稿";
+   await click('#back-poly');
+   assert.equal(draft.value,"未发的主对话草稿");
+   assert.equal($('.at-progress').open,true);
+   assert.equal(selected(),root);
+   await click('.at-row[data-action=at-visit]');
+   assert.equal(draft.value,"本步单独的草稿");
+   await click('#back-poly');
+   draft.value="";
+   console.log("PASS execution visit, direct native dispatch, selected topic, disclosure and independent drafts");
+ }
  assert.ok(!d.querySelector('[data-action=transfer-current],#reply-mode'));
+ {
+   const app=w.previewApp,original=app.callServerTool;
+   let attempts=[],runtime=false;
+   app.callServerTool=async msg=>{
+     if(msg.name==="app_mention_retry"){attempts.push(msg.arguments);return {structuredContent:{ok:true}}}
+     const res=await original.call(app,msg);
+     if(msg.name==="app_poly_detail"){
+       const event=res.structuredContent.poly.events.at(-1), c=event.coordination;
+       if(c){
+         c.lead=event.job;
+         Object.assign(c.steps[1],{engine:"agy",status:"failed",job:"interrupted",denied:true,retry:[2,3],
+           search:{folder:"/示例/文件",pattern:"*任务*",depth:3,ignore_case:true,signature:"a".repeat(64)}});
+         if(runtime)Object.assign(c.steps[1],{runtime:true,access:"edit",error:"未能查询 Node 和 Python 版本",search:undefined});
+         c.steps[2].status="skipped";delete c.steps[2].sid;
+       }
+     }
+     return res;
+   };
+   await click("[data-action=refresh]");
+   assert.ok($('.at-progress summary').textContent.includes("第 2 步需要确认"));
+   assert.ok($('.at-progress summary').textContent.includes("1 失败"));
+   assert.ok($('.at-progress summary').textContent.includes("1 跳过"));
+   $('.at-progress').open=true;
+   const finish=async v=>{
+     const box=$('#confirm');box.returnValue=v;box.close();box.dispatchEvent(new w.Event('close'));await tick()
+   };
+   draft.value="原有草稿";
+   await click('[data-action=at-retry]');
+   assert.ok($('#confirm').open);
+   assert.ok($('#confirm').textContent.includes("*任务*"));
+   assert.equal($('#confirm [name=lookup]').checked,false);
+   $('#confirm [name=lookup]').checked=true;
+   await finish("cancel");
+   assert.equal(attempts.length,0);
+   await click('[data-action=at-retry]');
+   $('#confirm [name=downstream]').checked=false;
+   await finish("ok");
+   assert.equal(attempts.length,1);
+   assert.equal(attempts[0].search,undefined);
+   assert.equal(attempts[0].downstream,false);
+   assert.equal(attempts[0].expected_job_id,"interrupted");
+   await click('[data-action=at-retry]');
+   $('#confirm [name=lookup]').checked=true;
+   await finish("ok");
+   assert.equal(attempts.length,2);
+   assert.equal(attempts[1].downstream,true);
+   assert.equal(attempts[1].search,"a".repeat(64));
+   runtime=true;
+   await click("[data-action=refresh]");
+   assert.ok($('.at-progress summary').textContent.includes("第 2 步未完成"));
+   assert.equal($('[data-action=at-retry]').textContent,"重试文件编辑");
+   await click('[data-action=at-retry]');
+   assert.ok($('#confirm').textContent.includes('跳过环境探测'));
+   assert.equal(d.querySelector('#confirm [name=lookup]'),null);
+   assert.ok($('#confirm [name=downstream]').checked);
+   await finish("cancel");
+   assert.equal(attempts.length,2);
+   console.log("PASS environment check denial shows an edit retry with explicit dependencies");
+   assert.equal(draft.value,"原有草稿");
+   draft.value="";
+   app.callServerTool=original;
+   console.log("PASS permission dialog, unchecked lookup, cancel, single and cascade retry, draft retained");
+ }
  await click("[data-action=poly-fold]");
  w.previewApp.resetPolyFixture();
  await click("[data-action=refresh]");
  console.log("PASS poly switch, native followup, inline delegation, automatic result and stable owner");
  await click('[data-action=new-task]');
- await click('[data-action=mode][data-id=flow]');
+ await manualFlow();
  assert.equal(d.querySelectorAll(".flow-step").length,4);
  assert.equal($('[name=flow-resume] option:checked').value,"-1");
  assert.equal($('.flow-step:last-child [name=flow-resume]').value,"0");
@@ -186,17 +464,33 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  $('#new-form textarea').value="编排验收";
  await click('#new-form [value=run]');
  assert.equal(last('app_workflow').steps[2].engine,"deepseek");
- assert.equal($('#trace .flow-state').textContent,'已完成');
+ assert.equal($('#trace .flow-state').textContent,'已结束');
  await click('[data-action=close-drawer]');
  if($('#filter-options').hidden)await click('#session-filters');
  assert.ok(!d.querySelector('#office-bar,#waiting-filter,[data-action=engine][data-id=workbuddy],[data-action=engine][data-id=doubaowork],[data-action=engine][data-id=qwenwork]'));
  assert.equal(d.querySelectorAll("#engines button").length,5);
- console.log("PASS four engines and workflow execution");
+ assert.deepEqual([...d.querySelectorAll('[data-action=kind]')].map(el=>el.dataset.id),["all","poly","native"]);
+ await click('[data-action=kind][data-id=native]');
+ assert.ok(!d.querySelector('#tree .poly-row'));
+ assert.ok($('#tree .native-row'));
+ await click('[data-action=kind][data-id=poly]');
+ assert.ok(!d.querySelector('#tree .native-row'));
+ await click('[data-action=kind][data-id=all]');
+ console.log("PASS four engines, conversation kind filters and workflow execution");
  await click('[data-action=engine][data-id=all]');
  await click('[data-action=session][data-id="codex:codex"]');
  assert.equal($('#pinned-only').hidden,true);
- await click('.session[aria-current=true] + .session-more');
- assert.ok(!$('#session-options').hidden);
+ {
+   const app=w.previewApp,caps=app.getHostCapabilities;
+   app.getHostCapabilities=()=>({...caps.call(app),updateModelContext:{}});
+   try{
+     await click('.session[aria-current=true] + .session-more');
+     assert.ok(!$('#session-options').hidden);
+     assert.equal(d.querySelector('[data-action="inject"]'),null,'manual context action was removed');
+     assert.ok(!$('#pin-session').hidden && !$('#rename-session').hidden && !$('#assignment').hidden);
+   }finally{app.getHostCapabilities=caps}
+   console.log("PASS session menu without manual context action, automatic sharing, delegation and native isolation");
+ }
  await click('#pin-session');
  assert.equal($('#pinned-only').hidden,false);
  await click('#pinned-only');
@@ -262,7 +556,7 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  console.log("PASS read legacy parent, child and source session without a competing relay UI");
  await click('[data-action=close-drawer]');
  await click('[data-action=new-task]');
- await click('[data-action=mode][data-id=flow]');
+ await manualFlow();
  await change('#recipe','verify');
  await change('.flow-step:nth-child(2) [name=flow-engine]','kimi');
  w.failNextVerify=true;
@@ -283,7 +577,7 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.equal(last('app_reroute_step').target_engine,'codex');
  assert.equal(d.querySelectorAll('#trace .milestone:first-child details').length,1);
  assert.equal(d.querySelectorAll('#trace .milestone:last-child details').length,2);
- assert.equal($('#trace .flow-state').textContent,'已完成');
+ assert.equal($('#trace .flow-state').textContent,'已结束');
  assert.ok(!d.querySelector('#trace [data-action=done]'));
  assert.ok(!w.calls.some(c=>c.name==="app_update_task"));
  console.log("PASS failed verification recovery and automatic completion after a successful check");
@@ -300,7 +594,8 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  key('/');
  assert.equal(d.activeElement,input);
  const detailCount=()=>w.calls.filter(c=>c.name==="app_get_session_detail").length;
- const before=detailCount();
+ const foldCount=()=>w.calls.filter(c=>c.name==="app_dispatch"&&c.a.session_id?.includes('"action":"native-fold"')).length;
+ const before=detailCount(),beforeFolds=foldCount();
  input.dispatchEvent(new w.Event("compositionstart",{bubbles:true}));
  query("梳理");
  key("Enter",{isComposing:true});
@@ -336,6 +631,7 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.equal(d.activeElement.dataset.id,"codex:codex");
  key("ArrowLeft");
  assert.equal(d.activeElement.dataset.action,"scope");
+ assert.equal(d.activeElement.dataset.id,"inbox");
  key("ArrowLeft");
  assert.equal(d.activeElement.getAttribute("aria-expanded"),"false");
  key("ArrowRight");
@@ -343,6 +639,10 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.equal(d.activeElement.dataset.id,"codex:codex");
  key("Home");
  assert.equal(d.activeElement.dataset.id,"group-workspace");
+ assert.equal(d.activeElement.dataset.action,"scope");
+ assert.equal(d.querySelectorAll('#tree [data-action=scope][data-id="group-workspace"]').length,1);
+ assert.equal(d.querySelector('#tree [data-id^="@native"]'),null);
+ assert.equal(foldCount(),beforeFolds,"keyboard expansion during search must not persist a temporary fold");
  key("End");
  assert.equal(d.activeElement.dataset.id,"codex:codex");
  key("Escape");
@@ -367,9 +667,16 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.equal(d.activeElement.dataset.id,"deepseek");
  key("Home");
  assert.equal(d.activeElement.dataset.id,"all");
- console.log("PASS keyboard search, IME, out-of-order results, blur, projects, tree and engine grid");
+ $('#session-kinds [tabindex="0"]').focus();
+ key("ArrowRight");
+ assert.equal(d.activeElement.dataset.id,"poly");
+ key("End");
+ assert.equal(d.activeElement.dataset.id,"native");
+ key("Home");
+ assert.equal(d.activeElement.dataset.id,"all");
+ console.log("PASS keyboard search, IME, out-of-order results, blur, project tree, engine and kind filters");
  await change('#new-project','inbox');
- if($('#workflow').hidden)await click('[data-action=mode][data-id=flow]');
+ if($('#workflow').hidden)await manualFlow();
  await change('#recipe','full');
  await change('#origin','agy');
  assert.equal($('.flow-step:first-child #origin').value,'agy');

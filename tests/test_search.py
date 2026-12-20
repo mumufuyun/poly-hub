@@ -38,6 +38,13 @@ class Discovery(TestCase):
         self.assertEqual(self.search("未归类"), (["new-333"], ["unassigned"]))
         self.assertEqual(self.search("报告",engine="kimi"), (["new-333"], []))
 
+    def test_search_by_bound_harness_name(self):
+        self.projects[1]["harness_projects"]={"deepseek":["Focus"],"all":["共同课题"],"agy":["AGY Team"]}
+        self.assertEqual(self.search("Focus"),(["id-123"],["a"]))
+        self.assertEqual(self.search("研究 共同课题",engine="deepseek"),(["id-123"],["a"]))
+        self.assertEqual(self.search("AGY Team",engine="deepseek"),([],[]))
+        self.assertEqual(self.search("Focus",project="p"),([],[]))
+
     def test_empty_project_and_scoped_parent(self):
         self.assertEqual(self.search("研究"), (["id-123"], ["g","a","b"]))
         self.assertEqual(self.search("空间 笔记"), ([], ["b"]))

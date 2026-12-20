@@ -1,3 +1,4 @@
+import type {Participant} from "./poly";
 import {listen} from "./lifetime";
 import {html,icon,engineIcon,byId,markdown} from "./markup";
 import {engines,engineIds,shortNames,jobStates,type Engine,type Job} from "./model";
@@ -5,38 +6,108 @@ import {configure,choiceChanged,modelControls,selection,type Choice,type Catalog
 
 type Tool=<T>(name:string,args?:Record<string,unknown>)=>Promise<T>;
 type Prefs={revision:number;agents:Partial<Record<Engine,Choice>>};
-type Step=Choice&{step:number;engine:Engine;job?:string;sid?:string;task:string;after:number[];
+type Step=Choice&{step:number;route?:"new"|"resume"|"";engine:Engine;job?:string;sid?:string;task:string;after:number[];
+  access?:"read"|"context"|"edit"|"native";denied?:boolean;runtime?:boolean;reused?:boolean;retry?:number[];
+  search?:{signature:string;folder:string;depth:number;pattern:string;ignore_case:boolean};
   status:Job["status"]|"skipped"|"pending";output:string;error:string};
-export type Coordination={steps:Step[];phase:Job["status"]|"planning"|"working"|"summary"};
+export type Coordination={lead?:string;summary_waiting?:boolean;steps:Step[];phase:Job["status"]|"planning"|"working"|"summary"};
 const aliases:Record<string,Engine>={codex:"codex",agy:"agy",antigravity:"agy",kimi:"kimi","kimi code":"kimi",
   deepseek:"deepseek","deepseek harness":"deepseek",dsh:"deepseek"};
 const names={codex:"Codex",agy:"Antigravity",kimi:"Kimi",deepseek:"DeepSeek"};
 // Kept in sync with mentions.names on the dispatch boundary. Ignore mail, links, escaped @ and code.
 const pattern=/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|``(?:[^`\n]|`(?!`))*(?:``|(?=\n|$))|`[^`\n]*(?:`|(?=\n|$))|(?:https?:\/\/|www\.)[^\s，。]+|(?<![a-z0-9_./+%\\@＠-])[@＠](antigravity|agy|codex|kimi(?: code)?|deepseek(?: harness)?|dsh)(?![a-z0-9_@＠/-]|\.[a-z0-9])/gi;
+function directive(s:string,end:number){
+  return s.slice(end).match(/^\[(?:新建|续用|复用)(?::[a-zA-Z0-9_.-]{1,160})?\]/)?.[0]||"";
+}
+function tagFor(m:Participant){
+  const sid=m.key.slice(m.engine.length+1);
+  return /^[a-zA-Z0-9_.-]{1,160}$/.test(sid)?"[续用:"+sid+"]":"";
+}
 function tokens(s:string){
   if(!/[@＠]/.test(s))return [];
   return [...s.matchAll(pattern)].flatMap(m=>m[1]?[{id:aliases[m[1].toLowerCase()],start:m.index!,end:m.index!+m[0].length}]:[]);
 }
 export const mentions=(text:string)=>tokens(text).map(t=>t.id);
+function inlineRoutes(text:string,modes:string[]){
+  tokens(text).reverse().forEach((t,n,all)=>{
+    const mode=modes[all.length-n-1];
+    if(mode&&!directive(text,t.end))text=text.slice(0,t.end)+mode+text.slice(t.end);
+  });
+  return text;
+}
+// Queued @ instructions contain private routing directives on the wire.
+// Editing words must not drop the selected threads or expose their IDs.
+export function queuedMention(encoded:string){
+  const tags=tokens(encoded),modes=tags.map(t=>directive(encoded,t.end));
+  let text=encoded;
+  for(let i=tags.length-1;i>=0;i--){
+    const end=tags[i].end;
+    if(modes[i])text=text.slice(0,end)+text.slice(end+modes[i].length);
+  }
+  return {text,encode:(value:string)=>inlineRoutes(value,modes)};
+}
 export function requestId(){return Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")}
-export function coordination(c:Coordination){
-  const finished=c.steps.filter(s=>s.status==="done").length;
-  const failed=c.steps.filter(s=>["failed","cancelled","skipped"].includes(s.status)).length;
-  const label=c.phase==="planning"?"正在分工":c.phase==="working"?"协作中":c.phase==="summary"?"正在汇总":
-      c.phase==="failed"?"协作中断":c.phase==="cancelled"?"已停止":failed?"部分完成":"已汇总";
-  return html`<details class="at-progress">
-    <summary><span class="at-avatars">${c.steps.map(s=>engineIcon(s.engine,16))}</span>
-      <span>${label}</span><small>${finished} / ${c.steps.length}</small>${icon("down",14)}</summary>
-    <div>${c.steps.map(s=>html`<section>
-      <header><span>${s.step}</span> ${engineIcon(s.engine,15)}<b>${engines[s.engine]}</b>
-      <small>${s.status==="pending"?"等待执行":s.status==="skipped"?"已跳过":jobStates[s.status]}</small></header>
+function stepRow(s:Step,lead?:string,single=false,summary=""){
+  const label=summary||(s.denied?"权限受限":s.reused&&s.status==="done"?"沿用结果":
+    s.status==="pending"?"等待执行":s.status==="skipped"?"已跳过":jobStates[s.status]);
+  const title=s.task?.replace(/^(负责|请)/,"").split(/[。；，\n]/)[0]||s.task;
+  const active=["queued","running","waiting"].includes(s.status);
+  const body=html`${!single&&html`<span class="step-number">${s.step}</span>`}${engineIcon(s.engine,15)}<b>${names[s.engine]}</b>
+    <span class="clip" title="${s.task}">${title}</span><small class="${summary?"running":s.status}">${label}</small>`;
+  return html`<section>
+    <div class="at-line">
+    ${s.sid&&s.status!=="skipped"&&s.status!=="pending"?html`<button class="at-row" data-action="at-visit" data-id="${s.engine+":"+s.sid}"
+      aria-label="进入第 ${s.step} 步 ${names[s.engine]} 会话，${s.task}，${label}">${body}${icon("right",13)}</button>`:
+      html`<div class="at-row">${body}</div>`}
+    ${s.job&&html`<div class="turn-actions" data-turn-title="${title}" data-turn-job="${s.job}"
+      data-turn-stop="${single&&lead?lead:s.job}" data-turn-after="${single&&lead?lead:s.job}" ${active&&"data-turn-active"}></div>`}
+    </div>
+    ${s.error&&html`<p class="error">${s.error}</p>`}
+    ${!!s.retry?.length&&lead&&html`<button class="at-retry" data-action="at-retry" data-id="${lead+":"+s.step}">${s.runtime?"重试文件编辑":s.denied?"处理权限并重试":s.status==="skipped"?"继续此步":"重试此步"}</button>`}
+    ${(s.task||s.output||s.job)&&html`<details class="at-extra"><summary>执行详情</summary>
       ${s.task&&html`<p>${s.task}</p>`}
-      <div class="at-meta">${s.after.length?"接第 "+s.after.join("、")+" 步":""}
-       ${s.model&&html`<span>${s.model} ${s.reasoning_effort}</span>`}
-       ${s.job&&html`<button data-action="job" data-id="${s.job}">执行记录</button>`}
-       ${s.sid&&html`<button data-action="at-visit" data-id="${s.engine+":"+s.sid}">进入会话</button>`}</div>
-      ${s.error?html`<p class="error">${s.error}</p>`:s.output?html`<div class="prose">${markdown(s.output)}</div>`:""}
-    </section>`)}</div></details>`;
+      <div class="at-meta">${s.route&&html`<span>${s.route==="resume"?"续用原生会话":"新建原生会话"}</span>`}${s.after.length?"接第 "+s.after.join("、")+" 步":""}
+        ${s.model&&html`<span>${s.model} ${s.reasoning_effort}</span>`}
+        ${s.job&&html`<button data-action="job" data-id="${s.job}">执行记录</button>`}</div>
+      ${s.output&&html`<div class="prose">${markdown(s.output)}</div>`}
+    </details>`}
+  </section>`;
+}
+export function coordination(c:Coordination){
+  const count=(status:Step["status"])=>c.steps.filter(s=>s.status===status).length;
+  const failed=count("failed"), skipped=count("skipped"), cancelled=count("cancelled");
+  const blocked=c.steps.find(s=>s.denied&&s.retry?.length);
+  const label=c.phase==="waiting"?"等你处理":blocked?"第 "+blocked.step+(blocked.runtime?" 步未完成":" 步需要确认"):c.phase==="planning"?"正在分工":c.phase==="working"?"协作中":c.phase==="summary"?(c.summary_waiting?"等待汇总":"正在汇总"):
+      c.phase==="failed"?"协作中断":c.phase==="cancelled"?"已停止":failed||skipped||cancelled?"部分完成":"已汇总";
+  if(c.steps.length===1)return html`<div class="at-progress single">${stepRow(c.steps[0],c.lead,true,c.phase==="summary"?label:"")}</div>`;
+  if(!c.steps.length)return html`<span class="poly-working">${label}</span>`;
+  const open=failed>0||c.phase==="working"||c.phase==="waiting";
+  return html`<details class="at-progress" ${open&&"open"}>
+    <summary><span class="at-avatars">${[...new Set(c.steps.map(s=>s.engine))].map(a=>engineIcon(a,16))}</span>
+      <span>${label}</span><small>${count("done")} / ${c.steps.length}</small>
+      ${failed>0&&html`<small class="failed">${failed} 失败</small>`}${skipped>0&&html`<small>${skipped} 跳过</small>`}
+      ${cancelled>0&&html`<small>${cancelled} 取消</small>`}${icon("down",14)}</summary>
+    <div>${c.steps.map(s=>stepRow(s,c.lead))}</div></details>`;
+}
+
+export function retryDialog(c:Coordination,s:Step){
+  const next=(s.retry||[]).slice(1).map(n=>c.steps[n-1]);
+  const search=s.search;
+  const writes=next.some(n=>n.access==="edit"||n.access==="native");
+  return html`<form method="dialog" id="retry-step">
+    <h2 id="confirm-title">${s.job?"重试":"继续"}第 ${s.step} 步 · ${engines[s.engine]}</h2>
+    <p>${s.task}</p>
+    ${s.access==="edit"&&html`<p>这一步可以修改项目文件。请先核对已完成的改动。</p>`}
+    ${s.access==="native"&&html`<p>重试前请核对原助手是否已经完成操作。</p>`}
+    ${s.runtime&&html`<p>上次查询运行环境时被拒绝。重试将要求 Antigravity 直接读写文件，跳过环境探测。已完成的步骤会沿用原结果。</p>`}
+    ${s.denied&&!s.runtime&&html`<p>后台工具调用被拒绝。${search?"可仅用已知资料重试，或允许 Poly Hub 查找一次文件名。":"请确认所需权限已在原客户端处理。重试会沿用原权限。"}</p>`}
+    ${search&&html`<div class="lookup"><label class="check-option"><input type="checkbox" name="lookup">允许本次查找并将结果交给 ${engines[s.engine]}</label>
+      <code>${search.folder}</code><div>${search.pattern} · 最多 ${search.depth} 层 · ${search.ignore_case?"忽略大小写":"区分大小写"}</div>
+      <small>最多返回 40 个路径，排除隐藏项与链接。不会开放终端权限。</small></div>`}
+    ${next.length>0&&html`<label class="check-option"><input type="checkbox" name="downstream" ${writes?"":"checked"}>
+      成功后继续${next.map(n=>"第 "+n.step+" 步 "+engines[n.engine]+(n.access==="edit"?"（可修改文件）":n.access==="native"?"（原生工具）":"")).join("、")}</label>`}
+    <footer><button value="cancel" autofocus>取消</button><button class="primary" value="ok">${s.job?"确认重试":"确认继续"}</button></footer>
+  </form>`;
 }
 
 export class Mentions {
@@ -44,16 +115,58 @@ export class Mentions {
   private settings=byId<HTMLDialogElement>("at-prefs");
   private field?:HTMLTextAreaElement;
   private range=[0,0];
+  private typed=false;
+  private plans=new WeakMap<HTMLTextAreaElement,{text:string;modes:string[]}>();
+  restoreRoutes(field:HTMLTextAreaElement,modes:string[]=[]){
+    this.plans.set(field,{text:field.value,modes:[...modes]});
+  }
+  routes(field:HTMLTextAreaElement){
+    const old=this.plans.get(field),text=field.value;
+    if(old?.text===text)return [...old.modes];
+    const modes:string[]=[];
+    if(old?.modes.length){
+      // Preserve only mentions outside the edited range, including repeated @s.
+      let start=0,tail=0;
+      const end=Math.min(text.length,old.text.length);
+      while(start<end&&old.text[start]===text[start])start++;
+      while(tail<end-start&&old.text[old.text.length-tail-1]===text[text.length-tail-1])tail++;
+      const current=tokens(text);
+      tokens(old.text).forEach((t,i)=>{
+        const pos=t.end<=start?t.start:t.start>=old.text.length-tail?t.start+text.length-old.text.length:-1;
+        const next=current.findIndex(n=>n.start===pos&&n.id===t.id);
+        if(next>=0&&old.modes[i])modes[next]=old.modes[i];
+      });
+    }
+    this.restoreRoutes(field,modes);
+    return modes;
+  }
+  // The existing MCP wire format accepts inline directives. Never expose
+  // native IDs in the textarea, saved conversation or delegated instruction.
+  encode(field:HTMLTextAreaElement,text:string){
+    const modes=this.routes(field);
+    return inlineRoutes(text,modes);
+  }
+  private candidates=new WeakMap<HTMLTextAreaElement,Participant[]>();
   private enabled=new Map<HTMLTextAreaElement,boolean>();
   private button=new Map<HTMLTextAreaElement,HTMLButtonElement>();
   private preferences?:Prefs;
   private epoch=0;
   private saving=false;
-  constructor(private tool:Tool,private notify:(s:string)=>void,private changed:()=>void){
+  constructor(private tool:Tool,private notify:(s:string)=>void,private changed:()=>void,
+    private manual:(field:HTMLTextAreaElement,goal?:string)=>boolean){
     this.list.addEventListener("click",e=>{
       const b=(e.target as Element).closest<HTMLButtonElement>("button");
-      if(!b)return;
+      if(!b||!this.field)return;
       if(b.dataset.id)this.insert(b.dataset.id as Engine);
+      else if(b.id==="manual-flow"){
+        const field=this.field,[start,end]=this.range;
+        // Only a typed completion owns a trigger. Opening the button while
+        // text is selected must never drop that selection from the goal.
+        const goal=this.typed?field.value.slice(0,start)+field.value.slice(end):field.value;
+        this.close();
+        field.focus({preventScroll:true});
+        if(!this.manual(field,goal))this.notify("会话已变化，请重新选择手动编排");
+      }
       else this.openPrefs();
     });
     byId("at-config").onclick=()=>this.openPrefs();
@@ -94,10 +207,12 @@ export class Mentions {
       }
       const buttons=[...this.list.querySelectorAll<HTMLButtonElement>("button[data-id]")];
       if(e.key==="Escape"){this.close();field.focus()}
-      else if(["ArrowUp","ArrowDown"].includes(e.key)){
-        const items=e.target===field?buttons:[...this.list.querySelectorAll<HTMLButtonElement>("button")];
+      else if(["ArrowUp","ArrowDown","Home","End"].includes(e.key)){
+        const items=[...this.list.querySelectorAll<HTMLButtonElement>("button")];
         const cursor=items.indexOf(e.target as HTMLButtonElement);
-        items[cursor<0?(e.key==="ArrowDown"?0:items.length-1):(cursor+(e.key==="ArrowDown"?1:-1)+items.length)%items.length]?.focus();
+        const next=e.key==="Home"?0:e.key==="End"?items.length-1:
+          cursor<0?(e.key==="ArrowDown"?0:items.length-1):(cursor+(e.key==="ArrowDown"?1:-1)+items.length)%items.length;
+        items[next]?.focus();
       }else if(e.target===field&&(e.key==="Enter"&&!e.shiftKey||e.key==="Tab"&&!e.shiftKey)){
         buttons[0]?.click();
       }else return;
@@ -122,7 +237,7 @@ export class Mentions {
       // code or a URL must never turn Enter into an invitation.
       if(prefix&&!aliases[prefix[1].toLowerCase()]&&field.selectionStart===field.selectionEnd&&
          tokens(before.slice(0,prefix.index)+"@codex").at(-1)?.start===prefix.index)
-        this.menu(field,prefix.index!,before.length,prefix[1]);
+        this.menu(field,prefix.index!,before.length,prefix[1],true);
       else this.close();
       if(changed)this.changed();
     };
@@ -132,40 +247,81 @@ export class Mentions {
     field.addEventListener("compositionend",()=>{composing=false;update()});
     field.addEventListener("click",()=>this.close());
     const chips=field.parentElement!.querySelector<HTMLElement>(".at-chips")!;
+    chips.onchange=e=>{
+      const select=e.target as HTMLSelectElement;
+      if(!select.matches(".at-route"))return;
+      e.stopPropagation();
+      const token=tokens(field.value)[Number(select.dataset.index)];
+      if(!token||token.id!==select.dataset.engine)return;
+      const end=token.end+directive(field.value,token.end).length;
+      const modes=this.routes(field);
+      modes[Number(select.dataset.index)]=select.value;
+      if(end!==token.end)field.setRangeText("",token.end,end,"preserve");
+      this.restoreRoutes(field,modes);
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+      field.focus({preventScroll:true});
+    };
     chips.onclick=e=>{
       const b=(e.target as Element).closest<HTMLButtonElement>("button");
       if(!b)return;
       const token=tokens(field.value)[Number(b.dataset.index)];
       if(!token)return;
-      field.setRangeText("",token.start,token.end,"start");field.focus();
+      const modes=this.routes(field);
+      modes.splice(Number(b.dataset.index),1);
+      field.setRangeText("",token.start,token.end+directive(field.value,token.end).length,"start");
+      this.restoreRoutes(field,modes);field.focus();
       field.dispatchEvent(new Event("input",{bubbles:true}));
     };
   }
-  sync(field:HTMLTextAreaElement,enabled:boolean){
-    if(!enabled&&this.field===field)this.close();
+  sync(field:HTMLTextAreaElement,enabled:boolean,available?:Participant[],manualOnly=false){
+    if(available)this.candidates.set(field,available);
+    if(!enabled&&!manualOnly&&this.field===field)this.close();
     this.enabled.set(field,enabled);
-    this.button.get(field)!.hidden=!enabled;
+    const trigger=this.button.get(field)!;
+    trigger.hidden=!enabled&&!manualOnly;
+    const label=manualOnly?"手动编排":"@ 助手参与编排";
+    trigger.title=label;
+    trigger.setAttribute("aria-label",label);
     const chips=field.parentElement!.querySelector<HTMLElement>(".at-chips")!;
-    const ids=enabled?mentions(field.value):[];
-    const key=ids.join(",");
+    const tags=enabled?tokens(field.value):[];
+    const members=this.candidates.get(field)||[];
+    const modes=this.routes(field);
+    const key=tags.length?JSON.stringify([tags.map((t,i)=>[t.id,directive(field.value,t.end)||modes[i]]),members.map(m=>[m.key,m.label])]):"";
     if(chips.dataset.key===key)return false;
     chips.dataset.key=key;
-    chips.hidden=!ids.length;
-    chips.innerHTML=html`${ids.map((id,i)=>html`<button type="button" data-index="${i}" aria-label="移除第 ${i+1} 个 @${names[id]}">
-      ${engineIcon(id,14)}${names[id]}${icon("close",12)}</button>`)}`.value;
+    chips.hidden=!tags.length;
+    chips.innerHTML=html`${tags.map(({id,end},i)=>{
+      const mode=directive(field.value,end)||modes[i]||"";
+      const list=members.filter(m=>m.engine===id);
+      const choices=[["","自动"],["[新建]","新建会话"]];
+      for(const m of list){
+        const tag=tagFor(m);
+        if(tag)choices.push([tag,"续用 · "+(m.label||names[id])]);
+      }
+      if(mode&&!choices.some(([v])=>mode===v))choices.push([mode,mode.includes(":")?"请重新选择":"续用会话"]);
+      return html`<span class="mention-chip">${engineIcon(id,14)}<span>${names[id]}</span>
+        <span class="chip-route"><select class="at-route" data-index="${i}" data-engine="${id}" aria-label="第 ${i+1} 步 ${names[id]} 会话">
+          ${choices.map(([v,label])=>html`<option value="${v}" ${v===mode?"selected":""}>${label}</option>`)}
+        </select>${icon("down",11)}</span>
+        <button type="button" data-index="${i}" aria-label="移除第 ${i+1} 个 @${names[id]}">${icon("close",12)}</button></span>`;
+    })}`.value;
     return true;
   }
   close(){
     if(this.field)this.button.get(this.field)!.setAttribute("aria-expanded","false");
     this.field=undefined;this.list.hidden=true;
   }
-  private menu(field:HTMLTextAreaElement,start:number,end:number,filter:string){
+  private menu(field:HTMLTextAreaElement,start:number,end:number,filter:string,typed=false){
     this.close();
-    const ids=engineIds.filter(id=>[engines[id],names[id],shortNames[id],id].some(n=>n.toLowerCase().startsWith(filter.toLowerCase())));
-    if(!ids.length)return;
-    this.field=field;this.range=[start,end];
+    // A linked native thread accepts plain text. Keep its existing manual
+    // workflow reachable without tokenising the user's native input.
+    const direct=this.enabled.get(field);
+    const ids=direct?engineIds.filter(id=>[engines[id],names[id],shortNames[id],id].some(n=>n.toLowerCase().startsWith(filter.toLowerCase()))):[];
+    if(direct?!ids.length:!this.manual(field))return;
+    this.field=field;this.range=[start,end];this.typed=typed;
     this.list.innerHTML=html`${ids.map(id=>html`<button type="button" data-id="${id}">${engineIcon(id,17)}${engines[id]}</button>`)}
-      <button type="button">${icon("settings",15)}默认模型</button>`.value;
+      ${!filter&&this.manual(field)&&html`<button type="button" id="manual-flow">${icon("layers",17)}手动编排</button>`}
+      ${direct&&html`<button type="button">${icon("settings",15)}默认模型</button>`}`.value;
     this.list.hidden=false;
     this.button.get(field)!.setAttribute("aria-expanded","true");
     this.position();

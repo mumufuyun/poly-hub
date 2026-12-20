@@ -16,7 +16,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const SERVER_JS = path.join(PLUGIN_ROOT, "server", "index.mjs");
 const BRIDGE_PY = path.join(PLUGIN_ROOT, "server", "bridge.py");
 const APP_HTML = path.join(PLUGIN_ROOT, "ui", "dist", "app.html");
-const appUri=`ui://agent-hub/app-1.6.3-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.5.1-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
 async function runBridge(dataDir, subcmd, args = []) {
   const { stdout } = await execFileAsync(
     "python3",
@@ -101,8 +101,8 @@ async function main() {
     assert.equal(entrypoints.length, 2, "Expected global and aux_pane entrypoints on open_hub");
     assert.ok(toolsByName.has("hub_overview"), "hub_overview missing");
     for (const appTool of [
-      "app_rework","app_reroute_step","app_workflow","app_workflow_template","app_task_detail","app_handoff_context","app_session_preference","app_retry_fresh",
-      "app_poly_detail","app_poly_send","app_open_reference","app_mention_send","app_mention_preferences",
+      "app_rework","app_reroute_step","app_workflow","app_workflow_template","app_task_detail","app_handoff_context","app_session_library","app_session_preference","app_retry_fresh",
+      "app_poly_detail","app_poly_send","app_open_reference","app_mention_send","app_mention_retry","app_mention_preferences",
       "app_get_dashboard","app_task_records",
       "app_dispatch","app_fork_codex",
       "app_pick_folders",
@@ -118,7 +118,15 @@ async function main() {
     for (const removed of ["app_open_desktop","app_desktop_replies","app_desktop_import","app_desktop_return","app_doubao_titles"]) {
       assert.ok(!toolsByName.has(removed), `${removed} must be removed`);
     }
-    console.log(`[PASS] MCP listTools verified (${toolsRes.tools.length} tools)`);
+    const checkNoEmptyEnum = (node, loc) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node.enum)) {
+        assert.ok(!node.enum.includes(""), `Empty string in enum breaks Gemini API (400 INVALID_ARGUMENT): ${loc}`);
+      }
+      for (const [k, v] of Object.entries(node)) checkNoEmptyEnum(v, `${loc}.${k}`);
+    };
+    for (const t of toolsRes.tools) checkNoEmptyEnum(t.inputSchema, t.name);
+    console.log(`[PASS] MCP listTools verified (${toolsRes.tools.length} tools, zero empty enums)`);
 
     for (const name of ["app_create_task", "app_dispatch", "app_handoff"]) {
       const schema = toolsByName.get(name).inputSchema.properties;

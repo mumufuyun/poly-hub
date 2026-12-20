@@ -11,12 +11,13 @@ const project = (id: string, name: string, parent_id = "") => ({
 const projects = [project(root, "我的项目"), project(first, "默认项目", root), project(other, "示例团队", root),
   project("group-personal", "个人空间"), project("personal-notes", "读书笔记", "group-personal")];
 const session = (engine:string, title:string, model:string) => ({
-  id:engine, key:engine + ":" + engine, short_id:engine, engine, title, model, project_id:first, pinned:false, is_active:true, updated:now,
+  library_scope:engine==="deepseek"?"":engine, id:engine, key:engine + ":" + engine, short_id:engine, engine, title, model, project_id:first, pinned:false, is_active:true, updated:now,
   live_state:"idle", cwd:dirs[0], kind_badge:"", reasoning_effort:engine==="codex" ? "high" : undefined
 });
 const sessions = [session("codex","梳理访谈反馈","demo-codex-a"),session("agy","整理科研场景","demo-agy-a-high"),session("kimi","核对资料清单","demo-kimi"),
   session("deepseek","回访记录交叉验证","")];
 const tasks:any[] = [], jobs:any[] = [];
+const library=new Map<string,any>();
 let seq = 0;
 function create(a:any, status:string) {
   const id = String(++seq);
@@ -187,6 +188,12 @@ function simulateMentions(a:any){
     step:i+1,engine,status:"done",...preferences.agents[engine],task:i?"核对访谈原话":"归纳用户反馈",
     after:i?[i]:[],output:i?"两条反馈来自不同用户，两人均提到重复选择目录。":"3 人中有 2 人提到重复选择目录。"
   }))};
+  for(const step of room.events.at(-1).coordination.steps){
+    const id="worker-"+(++seq),key=step.engine+":"+id;
+    step.sid=id;
+    children.push({...session(step.engine,step.task,""),key,id,execution_root:a.root});
+    transcript[key]=[{role:"user",text:step.task},{role:"assistant",text:step.output}];
+  }
   return {job,root:a.root,room};
 }
 function simulate(a:any){
@@ -333,12 +340,12 @@ export class App {
         const matches = (text:string) => words.every((q:string)=>text.toLowerCase().includes(q));
         const extras = Array.from({length:w.testPage||0},(_,i)=>({...session("codex","资料 "+i,""),
           id:"more-"+i,key:"codex:more-"+i}));
-        const hits = [...sessions,...extras].filter(s=>(a.engine==="all" || a.engine===s.engine) &&
+        const hits = [...sessions,...extras].filter(s=>!library.has(s.key) && (a.engine==="all" || a.engine===s.engine) &&
           (!a.pinned_only || s.pinned) && matches([path(s.project_id),s.engine,s.title].join(" ")));
         const matched_projects = !a.pinned_only && words.length
           ? [...projects.map(p=>p.id),"unassigned"].filter(id=>matches(path(id))) : [];
-        return result({...dashboard(),matched_projects,sessions:hits.slice(0,a.limit),
-          session_page:{matched:hits.length,max:1200,pinned:sessions.filter(s=>s.pinned).length}});
+        return result({...dashboard(),pending_inputs:w.previewInputs||[],harness_projects_version:1,mention_routing:1,native_expanded:w.previewGroups||[],library_hidden:[...library.keys()],matched_projects,sessions:hits.slice(0,a.limit),
+          session_page:{matched:hits.length,max:1200,pinned:sessions.filter(s=>s.pinned&&!library.has(s.key)).length}});
       }
       case "app_get_session_detail": {
         if(w.waitForHistory?.[a.turns])await w.waitForHistory[a.turns];
@@ -355,6 +362,16 @@ export class App {
           jobs:w.testConflict && same(w.testConflict)?[w.testConflict]:[],task_links,relay_routes:previewRelays(key),live_activity:{tools:["read_file","read_file","exec"]}});
       }
       case "app_pick_folders": return result({directories:w.testFolders || ["/示例/访谈原稿","/示例/对照材料"]});
+      case "app_session_library":{
+        if(a.action==="list")return result({ok:true,items:[...library.values()].filter(i=>i.state!=="deleted")});
+        const s=sessions.find(i=>i.key===a.key)!;
+        const item={key:s.key,engine:s.engine,title:s.title,native:s.library_scope,revision:"test-"+(++seq),
+          project:projects.find(p=>p.id===s.project_id)?.name,changed:now,synced:["codex","kimi"].includes(s.engine),
+          state:a.action==="purge"?"deleted":a.action==="archive"?"archived":"trash"};
+        if(a.action==="restore")library.delete(s.key);
+        else library.set(s.key,item);
+        return result({ok:true,item});
+      }
       case "app_session_preference":{
         const s:any=sessions.find(i=>i.id===a.session_id);
         s.original_title??=s.title;
@@ -437,6 +454,31 @@ export class App {
         return result(r);
       }
       case "app_dispatch": {
+        if(a.engine==="poly"&&!a.prompt){
+          const x=JSON.parse(a.session_id);
+          if(x.action==="answer_native"){
+            w.previewInputs=w.previewInputs.filter((entry:any)=>entry.token!==x.token);
+            return result({ok:true});
+          }
+          if(x.action==="native-fold"){
+            const groups=new Set(w.previewGroups);
+            if(x.open)groups.add(x.group);else groups.delete(x.group);
+            w.previewGroups=[...groups];return result({ok:true});
+          }
+          if(x.action==="attach"){
+            const s=sessions.find(s=>s.key===x.root)!;
+            const previous=[0,4].slice(2-Math.min(2,x.count));
+            const r=rooms.get(x.room)||{root:x.root,version:0,owner:s.key,members:[],events:[]};
+            r.members.push({key:s.key,label:s.title,engine:s.engine,ack:0,last:0});
+            for(const i of previous)r.events.push({seq:r.events.length+1,engine:s.engine,native:s.key,kind:"origin",prompt:turns[i].text,reply:turns[i?5:3].text,status:"done"});
+            if(x.room){r.version++;children.push(s);sessions.splice(sessions.indexOf(s),1)}
+            const {events,...room}=r;
+            Object.assign(sessions.find(s=>s.key===r.root)!,{poly:room,project_id:x.destination});
+            rooms.set(r.root,r);
+            return result({root:r.root,room});
+          }
+          throw Error("本地预览不支持此操作");
+        }
         if(a.return_job_id){
           const key=a.engine+":"+a.session_id;
           (transcript[key]??=[...turns]).push({role:"user",text:a.prompt},{role:"assistant",text:"已参考返回的访谈核对结果。"});
@@ -481,7 +523,10 @@ export class App {
       case "app_assign_session":sessions.find(s=>s.id===a.session_id)!.project_id=a.project_id;return result({ok:true});
       case "app_upsert_project":{
         const p=projects.find(p=>p.id===a.id)||project("demo"+ ++seq,a.name,a.parent_id);
-        Object.assign(p,{...a,id:p.id});
+        if(a.agy_projects?.[0]==="@poly/harness-projects/v1"){
+          const names=JSON.parse(a.agy_projects[1]);
+          Object.assign(p,{...a,id:p.id,harness_projects:names,agy_projects:names.agy,codex_projects:names.codex});
+        }else Object.assign(p,{...a,id:p.id});
         if(!projects.includes(p))projects.push(p);
         return result({project:p});
       }

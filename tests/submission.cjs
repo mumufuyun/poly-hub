@@ -8,7 +8,7 @@ log.on("jsdomError", e => { if(!e.message.includes("Could not parse CSS")) failu
 const { window:w } = new JSDOM(readFileSync("preview.html","utf8"),{
   virtualConsole:log, runScripts:"dangerously", pretendToBeVisual:true,
   beforeParse(w) {
-    Object.assign(w,{TextDecoder,TextEncoder,structuredClone,calls:[],
+    Object.assign(w,{TextDecoder,TextEncoder,structuredClone,previewGroups:[],calls:[],
       matchMedia:()=>({matches:false,addEventListener(){}})});
     Object.assign(w.HTMLDialogElement.prototype,{
       showModal(){this.setAttribute("open","")}, close(){this.removeAttribute("open")}
@@ -33,7 +33,7 @@ async function delayed(w,ok){
   const api=w.previewApp,original=api.callServerTool.bind(api);
   const requests=[],release=[];
   api.callServerTool=async req=>{
-    if(['app_dispatch','app_poly_send','app_workflow','app_mention_send'].includes(req.name)){
+    if(req.arguments?.engine!=='poly'&&['app_dispatch','app_poly_send','app_workflow','app_mention_send'].includes(req.name)){
       requests.push(req);
       const good=await new Promise(resolve=>release.push(resolve));
       if(!good)return {isError:true,structuredContent:{error:"本次模拟失败"}};
@@ -75,6 +75,7 @@ async function delayed(w,ok){
   ok(draft.value==='后续草稿'&&!send.disabled,'failed draft available');
   await change('#reply-engine','agy');
   await click('#send');
+  const dialog=$('#confirm');dialog.returnValue="ok";dialog.close();dialog.dispatchEvent(new w.Event("close"));await tick();
   ok(requests[4]?.name==='app_poly_send','cross-assistant request');
   await visit('kimi');await visit('codex');
   ok(send.disabled&&draft.value==='后续草稿','reopen pending handoff');
@@ -90,7 +91,9 @@ async function delayed(w,ok){
   await type('下一份任务草稿',entry);
   await finish(5);
   ok(!$('#new-task').hidden&&entry.value==='下一份任务草稿','do not navigate away from new draft');
-  await click('[data-action=mode]');
+  await click('#ask-new');
+  await click('#manual-flow');
+  ok(!$('#workflow').hidden,'manual workflow enabled from @');
   await click('#start');
   ok(requests[6]?.name==='app_workflow','workflow request');
   await visit('kimi');

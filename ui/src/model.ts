@@ -33,19 +33,40 @@ export const PERSONAL = "group-personal";
 export const PRODUCT = "inbox";
 export const UNASSIGNED = "unassigned";
 
+// The database and 2.4.0 snapshots still use the original preference
+// namespace. Translate it only at the boundary. Never use it as a project id.
+const oldPrefix = "@native/project/";
+export const foldKey = (id:string) => oldPrefix+id;
+export function projectFolds(keys:Iterable<string>) {
+  const result=new Set<string>();
+  for(const key of keys){
+    if(key.startsWith(oldPrefix))result.add(key.slice(oldPrefix.length));
+    else if(!key.startsWith("@native"))result.add(key);
+  }
+  return result;
+}
+export function revealBucket(expanded:Set<string>, projects:Project[], key:string){
+  const parent=projects.find(p=>p.id===key)?.parent_id;
+  if(parent)expanded.add(parent);
+  expanded.add(key);
+}
+export const sessionKinds={all:"全部会话",poly:"主会话",native:"原生会话"} as const;
+export type SessionKind=keyof typeof sessionKinds;
 export interface TreeState {
   activeProjectOrSpaceId: string;
   engineFilter: Engine | "all";
+  kindFilter: SessionKind;
   query: string;
   includePings: boolean;
   activeOnly: boolean;
   pinnedOnly: boolean;
-  polyOpen?:Set<string>;
+  polyOpen?:Set<string>; closedForks?:Set<string>;
   expanded: Set<string>;
   expandedSessions: Set<string>;
   history: Set<string>;
 }
 
+export type HarnessProjects = Partial<Record<Engine|"all",string[]>>;
 export interface Project {
   id: string;
   name: string;
@@ -55,16 +76,19 @@ export interface Project {
   cwds: string[];
   keywords: string[];
   agy_projects: string[];
+  codex_projects?: string[];
+  harness_projects?: HarnessProjects;
   color?: string;
   handoff_path: string;
   stats?: { sessions: number; active: number; running: number; tasks_open: number };
 }
 
 export interface Session {
+  library_scope?: Engine | "";
   is_sidecar?:boolean;
   session_kind?:string;
   poly?:import("./poly").Room; poly_parent?:string;
-  derived_from?:string;
+  derived_from?:string; execution_root?:string;
   fork_parent?:string;
   source_fork_job?:string;
   alias?:string; pinned?:boolean; original_title?:string;
@@ -81,6 +105,8 @@ export interface Session {
   updated: string;
   updated_epoch: number;
   is_active: boolean;
+  native_steps?: import("./poly").Participant[];
+  busy_natives?: string[];
   live_state: "running" | "attention" | "idle";
   live_detail: string;
   active_job?: Pick<Job, "id" | "status" | "started_at" | "created_at" | "engine"> | null;
@@ -91,7 +117,7 @@ export const stages = {
   running: "执行中",
   failed: "执行失败",
   todo: "待执行",
-  done: "已完成",
+  done: "已结束",
 };
 
 interface Execution {
@@ -120,12 +146,14 @@ export interface Task extends Execution, ForkLink {
 }
 
 export const jobStates = {
-  queued: "排队中", running: "执行中", done: "已结束", failed: "失败", cancelled: "已停止",
+  waiting:"等你处理", queued: "排队中", running: "执行中", done: "已回复", failed: "失败", cancelled: "已停止",
 };
 export type ForkLink = { fork_job_id?:string; fork_status?:keyof typeof jobStates };
 export interface JobSummary extends Execution, ForkLink {
+  coordinating?:boolean;
   relay_mode?:"call"|"handoff"|"";
   round_no?:number;
+  native_delivery?:{phase:"confirm"|"approved"|"submitting"|"pending"|"withdraw"|"active";reason?:string;token?:string};
   writer_conflict?:boolean;
   can_fork?:boolean;
   task_links?: TaskLink[];
@@ -149,9 +177,13 @@ export interface JobSummary extends Execution, ForkLink {
 }
 
 export interface Job extends JobSummary { output:string; fork_from_job?:string }
-export type JobStatus=Pick<JobSummary,"id"|"project_id"|"task_id"|"engine"|"session_id"|"resolved_session_id"|"status"|"started_at"|"created_at">;
+export type JobStatus=Pick<JobSummary,"coordinating"|"id"|"project_id"|"task_id"|"engine"|"session_id"|"resolved_session_id"|"status"|"started_at"|"created_at">;
 
 export interface Dashboard {
+  turns_version?:number;
+  harness_projects_version?: number;
+  mention_routing?: number;
+  native_expanded?: string[];
   matched_projects?: string[];
   session_page?: { matched: number; max: number; pinned: number };
   targets?:Target[];
@@ -177,10 +209,17 @@ export interface Detail {
   task_links?: TaskLink[];
   relay_routes?: TaskLink[];
   turns: { role: string; text: string; phase?: string }[];
+  trace?: TraceEvent[];
+  trace_page?: { more: boolean; limited: boolean; total: number };
   jobs: JobSummary[];
   live_activity: { tools?: string[] };
   log_tail: string;
 }
+
+export type TraceEvent = {
+  kind: "reasoning" | "tool_call" | "tool_result" | "permission" | "file_change" | "error" | "status" | string;
+  name?: string; text?: string; input?: string; output?: string; path?: string; status?: string; at?: string;
+};
 
 export function isActive(job: Pick<Job, "status">) {
   return job.status === "queued" || job.status === "running";
@@ -216,23 +255,42 @@ export function matchesProjectFilter(projects: Project[], itemProjectId: string,
   return false;
 }
 
-// Classification overrides can outlive a deleted project. Keep those sessions reachable.
-export function sessionBuckets(data: Dashboard) {
-  const ids = new Set(data.projects.map(p => p.id));
-  const buckets = new Map<string, Session[]>();
-  for (const session of data.sessions) {
-    const id = ids.has(session.project_id) ? session.project_id : UNASSIGNED;
-    if (!buckets.has(id)) buckets.set(id, []);
-    buckets.get(id)!.push(session);
+export function rowState(s:Session):Session["live_state"]{
+  if(s.live_state==="attention"||s.poly?.pending||s.poly?.requests?.length)return "attention";
+  return s.busy_natives?.length?"running":s.live_state;
+}
+export const recentSession=(s:Session)=>!!s.pinned||s.is_active||rowState(s)!=="idle";
+
+// The service already nests linked conversations. Also tolerate overlapping
+// rows during a refresh or from an older host. Resolve ownership BEFORE the
+// kind filter so that hiding the parent cannot promote a child to the root.
+export function sessionBuckets(data:Dashboard,kind:SessionKind="all"){
+  const ids=new Set(data.projects.map(p=>p.id));
+  const roots=new Set(data.sessions.map(s=>s.key));
+  const nested=new Set<string>();
+  for(const s of data.sessions){
+    for(const members of [s.poly?.members,s.native_steps]){
+      if(members)for(const m of members)if(m.key!==s.key)nested.add(m.key);
+    }
   }
-  const rank = { running: 0, attention: 1, idle: 2 };
-  for (const sessions of buckets.values()) {
-    sessions.sort((a, b) => Number(!!b.pinned)-Number(!!a.pinned) || rank[a.live_state] - rank[b.live_state] ||
-      b.updated_epoch - a.updated_epoch || Date.parse(b.updated) - Date.parse(a.updated));
+  const buckets=new Map<string,Session[]>(),seen=new Set<string>();
+  for(const s of data.sessions){
+    const owner=s.poly_parent||s.execution_root;
+    if(seen.has(s.key)||(!s.poly && (nested.has(s.key)||owner&&owner!==s.key&&roots.has(owner))))continue;
+    if(kind!=="all" && !!s.poly!==(kind==="poly"))continue;
+    seen.add(s.key);
+    const id=ids.has(s.project_id)?s.project_id:UNASSIGNED;
+    if(!buckets.has(id))buckets.set(id,[]);
+    buckets.get(id)!.push(s);
+  }
+  const rank={attention:0,running:1,idle:2};
+  for(const rows of buckets.values()){
+    rows.sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned)||
+      rank[rowState(a)]-rank[rowState(b)]||b.updated_epoch-a.updated_epoch||
+      Date.parse(b.updated)-Date.parse(a.updated));
   }
   return buckets;
 }
-
 const monthDay=new Intl.DateTimeFormat("zh-CN",{month:"short",day:"numeric"});
 export function relative(iso: string,compact=false) {
   const seconds = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);

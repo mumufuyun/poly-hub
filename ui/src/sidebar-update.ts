@@ -70,36 +70,83 @@ function stage(build:Build,source:string){
   });
 }
 
-export function sidebarUpdates(app:App,version:string,idle:()=>boolean,save:()=>unknown,notify:(s:string)=>void){
+type NativeHost={
+  nativeProbe:(current:string)=>Promise<Build|null>;
+  nativeStage:(current:string,sha256:string)=>Promise<{version:string;css:string;stylesOnly:boolean}>;
+  bindView:()=>void;
+};
+
+// WebKit stages only verified local code through its native bridge. A
+// dashboard hint cannot select a path, supply JavaScript, or load a Codex
+// sidebar bundle into the standalone client.
+async function nativeView(host:NativeHost,current:string,build:Build){
+  let candidate:View|undefined;
+  if(panel.__polyStage)throw Error("仍在载入上次更新");
+  const register=(next:View)=>{candidate=next};
+  panel.__polyStage=register;
+  try{
+    const result=await host.nativeStage(current,build.sha256);
+    if(result.version!==build.version||!result.css||
+       (result.stylesOnly?!!candidate:candidate?.version!==build.version))
+      throw Error("界面版本不一致");
+    return {css:result.css,next:candidate};
+  }catch(e){candidate?.dispose();throw e}
+  finally{if(panel.__polyStage===register)delete panel.__polyStage}
+}
+
+export function sidebarUpdates(app:App,version:string,idle:()=>boolean,save:()=>unknown,notify:(s:string)=>void,
+    pinReading:()=>()=>void){
+  const host="nativeProbe" in app ? app as unknown as NativeHost : undefined;
   let pending:Build|undefined, loading=false, retryAt=0, warned=false;
   let idleUntil=0;
-  let timer:number|undefined;
-  cleanup(()=>window.clearTimeout(timer));
+  let timer:number|undefined,probeTimer:number|undefined;
+  cleanup(()=>{window.clearTimeout(timer);window.clearTimeout(probeTimer)});
   function later(ms:number){
     window.clearTimeout(timer);
     timer=window.setTimeout(()=>void apply(),ms);
   }
   function activity(){idleUntil=Date.now()+1500}
   function safe(){
+    const editing=host&&document.activeElement?.matches("#continue-form textarea,#new-form textarea,#session-search");
     return !lifetime.aborted && !document.hidden && Date.now()>=idleUntil &&
-      !document.querySelector('dialog[open]') && !window.getSelection()?.toString() && idle();
+      !document.querySelector('dialog[open]') && (editing||!window.getSelection()?.toString()) && idle();
   }
   async function apply(){
     const build=pending;
     if(!build||loading||document.hidden||lifetime.aborted)return;
     if(!safe()||Date.now()<retryAt){later(Math.max(1600,retryAt-Date.now()));return}
     loading=true;
+    let next:View|undefined;
     try{
-      const {css,js}=await read(app,build);
-      if(!safe()||pending!==build)return;
-      const next=await stage(build,js);
-      if(!safe()||pending!==build){next.dispose();return}
       const style=document.querySelector<HTMLStyleElement>("style[data-poly]");
       if(!style)throw Error("样式不可用");
+      let css:string;
+      if(host){
+        ({css,next}=await nativeView(host,version,build));
+      }else{
+        const page=await read(app,build);
+        if(!safe()||pending!==build)return;
+        css=page.css;
+        next=await stage(build,page.js);
+      }
+      if(!safe()||pending!==build)return;
+      if(!next){
+        // No remount for a stylesheet-only change. Keep the native text
+        // editor, its undo stack, selection, and scroll containers intact.
+        const align=pinReading();
+        style.textContent=css;
+        align();
+        version=build.version;
+        const label=document.getElementById("hub-version");
+        if(label)label.textContent="Poly Hub "+version;
+        pending=undefined;
+        return;
+      }
       const restore=save(),previous=style.textContent;
-      // Commit without yielding between the last idle check and detaching the old view.
+      // Commit without yielding between the final idle check and the swap.
       const root=document.getElementById("app")!;
       const menu=document.getElementById("message-menu");
+      const focus=document.activeElement,align=host&&pinReading();
       const fresh=document.createElement("div");fresh.id="app";
       const callbacks=[app.ontoolinput,app.ontoolresult,app.onhostcontextchanged] as const;
       window.clearTimeout(timer);
@@ -108,33 +155,58 @@ export function sidebarUpdates(app:App,version:string,idle:()=>boolean,save:()=>
       try{
         style.textContent=css;
         next.mount(app,restore);
+        host?.bindView();
       }catch(err){
-        next.dispose();
         style.textContent=previous;
         document.getElementById("message-menu")?.remove();
         fresh.replaceWith(root);
         if(menu)document.body.append(menu);
         [app.ontoolinput,app.ontoolresult,app.onhostcontextchanged]=callbacks;
+        host?.bindView();
+        if(focus instanceof HTMLElement && root.contains(focus))focus.focus({preventScroll:true});
+        align?.();
         throw err;
       }
+      next=undefined;
       dispose();
     }catch{
-      retryAt=Date.now()+60000;
-      if(!warned){warned=true;notify("新版暂未加载，已保留当前页面。可从侧栏重新打开。")}
+      retryAt=Date.now()+(host?10000:60000);
+      if(!warned){warned=true;notify(host?"暂未更新，当前页面已保留，稍后自动重试。":"新版暂未加载，已保留当前页面。可从侧栏重新打开。")}
     }finally{
+      next?.dispose();
       loading=false;
       if(!lifetime.aborted && pending && !document.hidden)later(Math.max(1600,retryAt-Date.now()));
     }
   }
-  listen(document,"visibilitychange",()=>{if(!document.hidden&&pending)later(300)});
-  for(const event of ["pointerdown","keydown","input","wheel"] as const)
-    listen(document,event,activity,{capture:true,passive:true});
-  return (build?:Build)=>{
+  function offer(build?:Build|null){
     if(lifetime.aborted)return;
     if(!build||build.format!==1||typeof build.version!=="string"||typeof build.sha256!=="string"||!newer(version,build.version)||!/^[a-f0-9]{64}$/.test(build.sha256)){
       pending=undefined;window.clearTimeout(timer);return;
     }
     if(pending?.sha256!==build.sha256){pending=build;retryAt=0;warned=false}
     void apply();
-  };
+  }
+  let probing=false;
+  function scheduleProbe(delay:number){
+    if(!host||document.hidden||lifetime.aborted)return;
+    window.clearTimeout(probeTimer);
+    probeTimer=window.setTimeout(()=>void probe(),delay);
+  }
+  async function probe(){
+    if(!host||lifetime.aborted||document.hidden||probing)return;
+    probing=true;
+    try{
+      if(!loading&&document.documentElement.dataset.service==="ready")offer(await host.nativeProbe(version));
+    }catch{ /* A temporary transport failure leaves the mounted view in place. */ }
+    finally{probing=false;scheduleProbe(4000)}
+  }
+  listen(document,"visibilitychange",()=>{if(host)scheduleProbe(250);else if(!document.hidden&&pending)later(300)});
+  for(const event of ["pointerdown","keydown","input","wheel"] as const)
+    listen(document,event,activity,{capture:true,passive:true});
+  if(host){
+    listen(window,"focus",()=>scheduleProbe(300));
+    scheduleProbe(1800);
+    return (_build?:Build)=>{}; // Independent of sidebar polling and its auto-sync setting.
+  }
+  return offer;
 }

@@ -153,6 +153,28 @@ class RecentHistory(TestCase):
         self.assertEqual(tools,["test"])
         self.assertEqual(len(list(tr.read_events(self.path))),6)
 
+    def test_public_trace_keeps_reasoning_tools_results_and_permission(self):
+        write(self.path,[
+            dict(type="response_item",payload=dict(type="message",role="user",content="检查")),
+            dict(type="response_item",payload=dict(type="reasoning",summary=["先核对公开信息"])),
+            dict(type="response_item",payload=dict(type="function_call",name="exec",arguments={"cmd":"pwd","env":["A=B"]})),
+            dict(type="response_item",payload=dict(type="function_call_output",output={"stdout":"/tmp/demo","exit_code":0})),
+            dict(type="event_msg",payload=dict(type="networkApproval",message="需要联网")),
+            dict(type="response_item",payload=dict(type="message",role="assistant",phase="final_answer",content="完成")),
+        ])
+        rows,page=tr.trace_page(self.source)
+        self.assertEqual([r["kind"] for r in rows], ["reasoning","tool_call","tool_result","permission"])
+        self.assertEqual(rows[1]["name"],"exec")
+        self.assertIn('"stdout": "/tmp/demo"',rows[2]["output"])
+        self.assertEqual(rows[3]["text"],"需要联网")
+        self.assertFalse(page["more"])
+
+    def test_trace_is_bounded_and_marks_older_evidence(self):
+        write(self.path,[dict(type="response_item",payload=dict(type="function_call_output",output="x"*200000)) for _ in range(4)])
+        rows,page=tr.trace_page(self.source,limit=2)
+        self.assertEqual(rows,[])
+        self.assertFalse(page["more"])
+
     def test_split_utf8_partial_record_sparse_history_and_bad_lines(self):
         write(self.path,[message("user","第一问"),message("assistant","先前证据"),message("user","再检查"),
                          dict(type="response_item",payload=dict(type="function_call_output",output="🍊"*310000)),
