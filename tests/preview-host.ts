@@ -295,6 +295,18 @@ function fixture(a:any){
   return {id:run.id,ok:true};
 }
 
+const welcomeDemo=!!(window as any).welcomeDemo;
+let simulated={revision:0,lead:""};
+const samples=sessions.slice();
+const folders=[
+  {id:"research",name:"研究资料",cwd:"~/Documents/研究资料",keys:["codex","agy"]},
+  {id:"data",name:"数据分析",cwd:"~/Projects/数据分析",keys:["codex"]},
+  {id:"notes",name:"读书笔记",cwd:"~/Documents/读书笔记",keys:["agy"]}
+];
+if(welcomeDemo){
+  projects.splice(2);projects[1].cwds=[];
+  sessions.length=0;tasks.length=0;jobs.length=0;
+}
 export class App {
   resetPolyFixture(){
     rooms.clear();
@@ -309,6 +321,27 @@ export class App {
     const result = (data:any) => ({structuredContent: JSON.parse(JSON.stringify(data))});
     const task = tasks.find(t=>t.id===(a.task_id || a.id));
     switch(name){
+      case "app_first_run":{
+        if(!welcomeDemo)throw Error("此预览未开启首次使用体验");
+        const rows=folders.map(f=>({...f,engines:f.keys.filter(k=>a.engines?.includes(k))}))
+          .filter(f=>f.engines.length).map(f=>({...f,count:f.engines.length}));
+        if(a.action==="detect")return result({...simulated,states:w.demoStates||{codex:"signed",agy:"signed",kimi:"unknown",deepseek:"missing"}});
+        if(a.action==="preview")return result({projects:w.emptyPreview?[]:rows,failed:w.failedPreview||[]});
+        const added=[];
+        for(const f of rows.filter(row=>a.projects.includes(row.id))){
+          if(!projects.some(p=>p.id===f.id)){
+            projects.push({...project(f.id,f.name,root),cwds:[f.cwd]});added.push(f.id);
+          }
+          for(const key of f.engines){
+            const id=f.id+"-"+key;
+            if(sessions.some(s=>s.id===id))continue;
+            sessions.push({...samples.find(s=>s.engine===key)!,id,key:key+":"+id,project_id:f.id,cwd:f.cwd,
+              title:f.id==="data"?"整理实验批次":f.id==="notes"?"归纳本周阅读":key==="agy"?"复核实验设计":"整理研究思路"});
+          }
+        }
+        simulated={revision:simulated.revision+1,lead:a.lead||simulated.lead};
+        return result({...simulated,added});
+      }
       case "app_studio":return result(fixture(a));
       case "app_open_reference":return result({ok:true,mode:"preview"});
       case "app_mention_preferences":{
@@ -344,7 +377,7 @@ export class App {
           (!a.pinned_only || s.pinned) && matches([path(s.project_id),s.engine,s.title].join(" ")));
         const matched_projects = !a.pinned_only && words.length
           ? [...projects.map(p=>p.id),"unassigned"].filter(id=>matches(path(id))) : [];
-        return result({...dashboard(),pending_inputs:w.previewInputs||[],harness_projects_version:1,mention_routing:1,native_expanded:w.previewGroups||[],library_hidden:[...library.keys()],matched_projects,sessions:hits.slice(0,a.limit),
+        return result({...dashboard(),...(welcomeDemo?{setup:simulated,engines:Object.fromEntries(Object.entries(w.demoStates||{codex:"signed",agy:"signed",kimi:"unknown",deepseek:"missing"}).map(([e,s])=>[e,{available:s!=="missing"}]))}:{}),interaction_version:1,pending_inputs:w.previewInputs||[],harness_projects_version:1,mention_routing:1,native_expanded:w.previewGroups||[],library_hidden:[...library.keys()],matched_projects,sessions:hits.slice(0,a.limit),
           session_page:{matched:hits.length,max:1200,pinned:sessions.filter(s=>s.pinned&&!library.has(s.key)).length}});
       }
       case "app_get_session_detail": {
@@ -456,6 +489,7 @@ export class App {
       case "app_dispatch": {
         if(a.engine==="poly"&&!a.prompt){
           const x=JSON.parse(a.session_id);
+          if(x.action==="open_owner")return result({ok:true});
           if(x.action==="answer_native"){
             w.previewInputs=w.previewInputs.filter((entry:any)=>entry.token!==x.token);
             return result({ok:true});

@@ -23,6 +23,9 @@ async function check(dir,match){
  }finally{await client.close()}
 }
 try{
+ await check(cli,0);
+ assert.ok(existsSync(join(desktop,"agent_hub.sqlite3")));
+ assert.ok(!existsSync(join(cli,"agent_hub.sqlite3")));
  await check(desktop,0);
  await check(cli,1);
  assert.ok(!existsSync(join(cli,"agent_hub.sqlite3")));

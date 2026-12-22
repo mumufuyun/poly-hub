@@ -318,6 +318,13 @@ def finish(db,jid,*,hub_only=False):
                 db.execute("""UPDATE poly_rooms SET owner=? WHERE root=? AND NOT EXISTS(
                     SELECT 1 FROM poly_members WHERE root=? AND last_main>?)""",
                     (key,root,root,e["seq"]))
+    if status=="cancelled" and not key and job["resolved_session_id"] and not hub_only:
+        candidate=engine+":"+job["resolved_session_id"]
+        linked=member(db,candidate)
+        if (not linked or linked["root"]==root) and not coordinating(db,jid):
+            db.execute("""INSERT OR IGNORE INTO poly_members(native,root,label,linked,cursor)
+                           VALUES(?,?,?,?,?)""",(candidate,root,e["prompt"][:60],0,"[]"))
+            key=candidate
     text=job["output"] if status=="done" else job["error"]
     if status=="failed" and job["output"] and job["error"].startswith("交付待核实"):
         text+="\n\n"+job["output"]
@@ -500,7 +507,7 @@ def detail(api,db,p):
         info["assets"]=dialogue.assets(db,root)
         excluded={a[0] for a in db.execute("SELECT seq FROM poly_excluded WHERE root=?",(root,))}
         info["studio"]=studio.overview(db,root,r["project"])
-        events=db.execute("""SELECT e.*,j.task_id,j.status AS live,j.model,j.reasoning_effort,j.native_json,
+        events=db.execute("""SELECT e.*,j.task_id,j.status AS live,j.stop_state,j.model,j.reasoning_effort,j.native_json,
                      l.reply_to,l.anchor_seq,f.id AS fork_job_id, f.status AS fork_status
               FROM poly_events e LEFT JOIN jobs j ON e.job=j.id
               LEFT JOIN poly_reply_links l ON l.job=e.job
@@ -531,7 +538,8 @@ def detail(api,db,p):
             native=item.pop("native_json",None)
             if native and item["status"]=="running" and json.loads(native).get("phase") not in ("input","answered"):
                 state=json.loads(native)
-                item["native_delivery"]={k:state[k] for k in ("phase","reason","token") if k in state}
+                if state.get("phase")=="active":item["stop_state"]="external"
+                item["native_delivery"]={k:state[k] for k in ("phase","reason","token","waiting") if k in state}
             total+=len(item["prompt"])+len(item["reply"])
             if total>400000 and listing:break
             if item.get("job"):
@@ -633,7 +641,7 @@ def create(api,db,directory,p):
               source=dict(project_id=pid,title=text.strip().splitlines()[0][:60]))
     response=api.spawn_job(db,directory,engine=engine,project_id=pid,prompt=text,cwd=p.get("cwd",""),
         extra_dirs=p.get("extra_dirs"),model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
-        continuation_mode="new",poly_spec=spec)
+        continuation_mode="new",poly_spec=spec,permission_mode=p.get("permission_mode",""))
     if response.get("job"):response.update(root=key,room=meta(db,room(db,key)))
     return response
 
@@ -690,4 +698,4 @@ def send(api,db,directory,p):
     extra=inherited_dirs(db,root,pid,cwd,sid,engine) if p.get("include",True) or sid else []
     return api.spawn_job(db,directory,engine=engine,session_id=sid,cwd=cwd,project_id=pid,prompt=text,extra_dirs=extra,
                          model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
-                         continuation_mode=mode,poly_spec=spec)
+                         continuation_mode=mode,poly_spec=spec,permission_mode=p.get("permission_mode",""))

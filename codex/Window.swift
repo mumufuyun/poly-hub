@@ -21,7 +21,15 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
     var serialId=0
     var pending:[Int:Reply]=[:]
     var writes=Set<Int>()
-    let root = Bundle.main.bundleURL.deletingLastPathComponent()
+    // The desktop distribution embeds a private service. The Codex plugin
+    // edition continues to use the service next to the application.
+    let root:URL = {
+        if let local=Bundle.main.resourceURL?.appendingPathComponent("runtime"),
+           FileManager.default.isExecutableFile(atPath:local.appendingPathComponent("bin/agent-hub").path){
+            return local
+        }
+        return Bundle.main.bundleURL.deletingLastPathComponent()
+    }()
     let releases=NativeReleases(home:FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath(),
         runtime:Bundle.main.object(forInfoDictionaryKey:"PolyRuntime") as? String ?? "",
         initial:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")
@@ -72,7 +80,7 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         win.center()
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
-        show("正在连接 Codex 插件…")
+        show("正在连接 Poly Hub…")
         startService()
     }
     func show(_ text:String){
@@ -197,7 +205,8 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         if method=="tools/call",let name=params["name"] as? String,!readOnly.contains(name) {
             let target=(params["arguments"] as? [String:Any])?["target"] as? String ?? ""
             let preview=name=="app_open_reference" && (target.hasPrefix("poly-hub:preview/") || target.hasPrefix("poly-hub:resolve/"))
-            if !preview {writes.insert(id)}
+            let setupRead=name=="app_first_run" && ["detect","preview"].contains((params["arguments"] as? [String:Any])?["action"] as? String ?? "")
+            if !preview && !setupRead {writes.insert(id)}
         }
         write(["id":id,"jsonrpc":"2.0","method":method,"params":params],channel)
         DispatchQueue.main.asyncAfter(deadline:.now()+(method=="initialize" ? 12:65)){[weak self] in

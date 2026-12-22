@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager,ExitStack
+import execution_control as control
 import agy_review
-import agy_acp
+import agy_policy
+import agy_acp,interactive_acp
 import dispatch_events
 import codex_rpc
 import live_input
@@ -225,6 +227,8 @@ def build_command(
         kimi_bin = ar.find_bin("kimi", ar.KIMI_BIN_CANDIDATES)
         if not kimi_bin:
             return [], "未找到 kimi CLI（~/.kimi-code/bin/kimi）。"
+        if agy_mode!="isolated_plan":
+            return [kimi_bin,"acp"], None
         cmd = [kimi_bin, *additions]
         if agy_mode=="isolated_plan":
             # Kimi Code 2.9 rejects --plan with -p. Its non-interactive
@@ -398,6 +402,16 @@ def finalize_job(
         if not row or row["task_id"] != task_id or row["status"] not in ("running", "queued"):
             return
         ts = hs.now_iso()
+        if status=="cancelled":
+            control.finish(conn,job_id,error_text or "已停止",resolved_sid)
+            return
+        if row["stop_state"]:
+            # A normal reply may beat an interrupt. A failed connection is not a stop receipt.
+            unknown=status!="done"
+            conn.execute("""UPDATE jobs SET stop_state=?,stop_requested_at=0 WHERE id=?""",
+                         ("unconfirmed" if unknown else "",job_id))
+            if unknown:
+                error_text="停止未确认，请核对原会话。"+(error_text or "")
         if task_id and not conn.execute("""SELECT 1 FROM tasks
                 WHERE id=? AND status='running' AND job_id=?""",(task_id,job_id)).fetchone():
             conn.execute("UPDATE jobs SET status='cancelled',error='该任务已由其他步骤接手',finished_at=? WHERE id=?",
@@ -410,7 +424,8 @@ def finalize_job(
             if error_text:
                 status = "failed"
         conn.execute("""UPDATE jobs SET status=?,resolved_session_id=?,output=?,error=?,finished_at=?,
-                 dispatch_state=CASE WHEN ?='done' THEN 'completed' WHEN ?='cancelled' THEN 'cancelled' ELSE 'failed' END,
+                 dispatch_state=CASE WHEN ?='done' THEN 'completed' WHEN ?='cancelled' THEN 'cancelled'
+                 WHEN stop_state='unconfirmed' THEN 'unknown' ELSE 'failed' END,
                  attention_kind=CASE WHEN ?='done' THEN '' ELSE COALESCE(NULLIF(attention_kind,''),'error') END,
                  attention_message=CASE WHEN ?='done' THEN '' ELSE ? END,
                  native_json=CASE WHEN native_json LIKE '%"phase": "input"%' OR native_json LIKE '%"phase": "answered"%' THEN '' ELSE native_json END
@@ -459,6 +474,16 @@ def run_job(data_dir: str, job_id: str) -> int:
             db.close()
         try:
             next_id = run_one(data_dir, job_id)
+        except (control.Interrupted,control.Unconfirmed) as exc:
+            db=hs.open_db(data_dir)
+            try:
+                job=db.execute("SELECT * FROM jobs WHERE id=?",(job_id,)).fetchone()
+                confirmed=isinstance(exc,control.Interrupted)
+                if not confirmed:control.uncertain(db,job_id,str(exc))
+                finalize_job(db,job_id,job["task_id"],"cancelled" if confirmed else "failed",
+                             job["resolved_session_id"] or job["session_id"],"",str(exc) or "已停止",data_dir)
+            finally:db.close()
+            return 0 if confirmed else 1
         except Exception as exc:
             db = hs.open_db(data_dir)
             try:
@@ -498,6 +523,7 @@ def run_one(data_dir: str, job_id: str):
         job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if not job or job["status"] != "running":
             return 0
+        control.check(conn,job_id)
         engine = job["engine"]
         session_id = job["session_id"] or ""
         task_id = job["task_id"] or ""
@@ -541,6 +567,7 @@ def run_one(data_dir: str, job_id: str):
             evidence=mentions.execute(conn,data_dir,job,at,run_job)
             if evidence is None:return 0
             delayed=mentions.claim_summary(conn,job,at,effective_sid)
+            if delayed is None:return 0
             graph=json.loads(at["context"])
             mentions.check_replies(conn,graph)
             if graph.get("original"):
@@ -570,7 +597,7 @@ def run_one(data_dir: str, job_id: str):
         main_turn=scope and not at and not previous and conn.execute(
             "SELECT 1 FROM poly_events WHERE job=? AND kind IN ('say','call')",(job_id,)).fetchone()
         native_network_required=room_docs.native_read_requested(job["prompt"])
-        if main_turn and room_docs.host_read_requested(job["prompt"]):
+        if main_turn and not job["permission_mode"] and room_docs.host_read_requested(job["prompt"]):
             host_material,host_error=host_feishu_material(job["prompt"])
             if host_material:
                 effective_prompt=poly_context.add_material(room_docs.material_context(host_material),effective_prompt)
@@ -641,6 +668,11 @@ def run_one(data_dir: str, job_id: str):
                 strict=planner
                 workspace=studio.scope_mode(conn,job)
                 agy_mode="isolated_plan" if strict else "isolated" if workspace in ("copy","empty") else "execute"
+                mode=job["permission_mode"]
+                live_input.validate_mode(engine,mode)
+                if mode and (strict or fork_source or workspace!="shared"):
+                    raise ValueError("当前工作区无法使用指定权限，未执行")
+                if mode=="sandbox":agy_mode="isolated"
                 cmd, err_msg = build_command(
                     engine=engine,
                     prompt=effective_prompt,
@@ -686,6 +718,7 @@ def run_one(data_dir: str, job_id: str):
                         conn.execute("BEGIN IMMEDIATE")
                         if conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0] != "running":
                             return None
+                        control.check(conn,job_id)
                         with log_file.open("a", encoding="utf-8") as diagnostics:
                             proc = subprocess.Popen(
                                 cmd,
@@ -706,28 +739,29 @@ def run_one(data_dir: str, job_id: str):
                     if engine=="deepseek" and "--json" in cmd:stream=dispatch_events.DeepSeekStream(effective_sid)
                     chunks: list[str] = []
                     total_len = 0
-                    if proc.stdout:
-                        with proc.stdout:
-                            for line in proc.stdout:
-                                if stream:
-                                    stream.feed(line)
-                                    if stream.sid and not effective_sid and not stream.error:
-                                        effective_sid=stream.sid
-                                        with conn:
-                                            conn.execute("UPDATE jobs SET resolved_session_id=? WHERE id=? AND status='running'",(effective_sid,job_id))
-                                    continue
-                                append_log(log_file, line.rstrip("\n"))
-                                if engine == "codex" and not effective_sid and (new_sid := codex_thread(line)):
-                                    if new_sid == fork_source:
+                    with control.local_process(data_dir,job_id,proc) as wait_child:
+                        if proc.stdout:
+                            with proc.stdout:
+                                for line in proc.stdout:
+                                    if stream:
+                                        stream.feed(line)
+                                        if stream.sid and not effective_sid and not stream.error:
+                                            effective_sid=stream.sid
+                                            with conn:
+                                                conn.execute("UPDATE jobs SET resolved_session_id=? WHERE id=? AND status='running'",(effective_sid,job_id))
                                         continue
-                                    effective_sid = new_sid
-                                    with conn:
-                                        conn.execute("UPDATE jobs SET resolved_session_id=? WHERE id=? AND status='running'",
-                                                     (new_sid, job_id))
-                                if total_len < MAX_OUTPUT_CHARS * 4:
-                                    chunks.append(line)
-                                    total_len += len(line)
-                    rc = proc.wait()
+                                    append_log(log_file, line.rstrip("\n"))
+                                    if engine == "codex" and not effective_sid and (new_sid := codex_thread(line)):
+                                        if new_sid == fork_source:
+                                            continue
+                                        effective_sid = new_sid
+                                        with conn:
+                                            conn.execute("UPDATE jobs SET resolved_session_id=? WHERE id=? AND status='running'",
+                                                         (new_sid, job_id))
+                                    if total_len < MAX_OUTPUT_CHARS * 4:
+                                        chunks.append(line)
+                                        total_len += len(line)
+                        rc = wait_child()
 
                     if stream:return "",rc,stream.result(rc)
                     raw_out = "".join(chunks)
@@ -735,11 +769,31 @@ def run_one(data_dir: str, job_id: str):
                         engine, raw_out, effective_sid, rc, last_msg_file, cwd, started_epoch
                     )
 
+                check_turbo=None
+                if engine=="agy" and agy_mode=="execute":
+                    ordinary=agy_policy.ordinary(access=access, role=isolated[0] if isolated else "",
+                        step=step_role, protected=protected, workspace=workspace, agy_mode=agy_mode)
+                    check_turbo=agy_policy.resolve(conn,job,cmd,cwd,effective_sid,extra_dirs,ar,ordinary,
+                        lambda note:append_log(log_file,"[Poly Hub · Antigravity] "+note))
+
                 def execute_once(cmd,sid,prompt):
-                    if engine=="agy" and agy_mode=="execute" and not bridge_source:
-                        interactive=agy_acp.execute(conn,job,cmd,sid,prompt,effective_model,
-                            job["reasoning_effort"] or "",extra_dirs)
-                        if interactive is not None:return interactive
+                    control.check(conn,job_id)
+                    # Ordinary Kimi print mode forces auto even on resume. Never
+                    # fall back to print for interactive turns. Planner is tool-limited.
+                    if (engine=="kimi" and cmd[1:]==["acp"]) or (engine=="deepseek" and mode=="interactive"):
+                        return interactive_acp.execute(conn,job,cmd,sid,prompt,effective_model,extra_dirs)
+                    if engine=="agy" and agy_mode=="execute":
+                        if check_turbo:check_turbo(cmd,sid)
+                        if not bridge_source:
+                            interactive=agy_acp.execute(conn,job,cmd,sid,prompt,effective_model,
+                                job["reasoning_effort"] or "",extra_dirs,turbo=bool(check_turbo))
+                            if interactive is not None:return interactive
+                        if mode!="interactive":
+                            # Only a pre-submission ACP failure can fall back to print.
+                            # The raw user prompt remains a single positional value.
+                            if check_turbo:check_turbo(cmd,sid)
+                            control.check(conn,job_id)
+                            return invoke([*cmd,agy_policy.SWITCH] if check_turbo else cmd,sid)
                     native=(engine=="codex" and cmd[1:2]==["exec"] and not strict and not fork_source
                             and workspace=="shared" and (not sid or codex_native.UUID.fullmatch(sid)))
                     if native:
@@ -759,6 +813,8 @@ def run_one(data_dir: str, job_id: str):
                         except codex_native.NativeError as err:
                             result=conn.execute("SELECT resolved_session_id FROM jobs WHERE id=?",(job_id,)).fetchone()
                             return "",1,(False,result[0] or sid,"",str(err))
+                    if mode and mode!="sandbox":
+                        return "",1,(False,sid,"","无法使用指定权限或交互连接，未发送。请在原助手处理或另开会话。")
                     return invoke(cmd,sid)
 
                 attempt=execute_once(cmd,effective_sid,effective_prompt)
@@ -788,7 +844,9 @@ def run_one(data_dir: str, job_id: str):
                     kind,info=request
                     confirm=kind=="confirm"
                     reply=live_input.ask(conn,job_id,info["question"],info.get("target","")+"\n"+info.get("details",""),
-                        options=info.get("options",[]),kind="confirm" if confirm else "ask")
+                        options=info.get("options",[]),kind="confirm" if confirm else "ask",
+                        multiple=bool(info.get("multiple") and info.get("options")),
+                        fixed=bool(info.get("multiple") and info.get("options")))
                     if reply is None:
                         finalize_job(conn,job_id,task_id,"failed",resolved_sid,"","用户拒绝，已停止",data_dir)
                         return 1
@@ -807,6 +865,7 @@ def run_one(data_dir: str, job_id: str):
                     parsed_out=transcript.clean(parsed_out,"assistant")
                     request=dialogue.decode(parsed_out) if ok else None
                 if request:
+                    control.check(conn,job_id)
                     if not resolved_sid:
                         raise ValueError("未得到原生会话标识，请在原助手核对后继续。"+request[1]["question"])
                     if engine=="kimi" and agy_mode=="isolated_plan":

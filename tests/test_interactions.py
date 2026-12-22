@@ -154,6 +154,10 @@ class Checks(TestCase):
                 for sid in ("", "resume-id"):
                     cmd, err = worker.build_command(eng, "run", sid, self.one, model, effort, "", self.two / "output", [str(self.two)])
                     self.assertIsNone(err)
+                    if eng=="kimi":
+                        # cwd, model, extra directories and session id now travel over ACP.
+                        self.assertEqual(cmd,["/sample/cli","acp"])
+                        continue
                     self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(self.two))
                     if model:
                         self.assertIn(model, cmd)

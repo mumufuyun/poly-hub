@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import json, os, shutil, sqlite3, uuid
 import hub_store as hs
+import group_control as groups
 import poly
 import poly_context
 import runtime_options as options
@@ -199,7 +200,7 @@ def group_executions(items, overrides):
 
 
 def overview(db,key,project,limit=5):
-    rows=db.execute("""SELECT r.id,r.kind,r.prompt,r.created,r.task,r.mode,t.status AS stage,
+    rows=db.execute("""SELECT r.id,r.kind,r.prompt,r.created,r.task,r.mode,r.summary,t.status AS stage,
             t.result_summary,t.job_id,t.active_step
             FROM studio_runs r LEFT JOIN tasks t ON t.id=r.task
             WHERE r.root=? AND r.project=? AND r.kind!='mention' AND (r.task IS NULL OR t.id IS NOT NULL)
@@ -210,9 +211,14 @@ def overview(db,key,project,limit=5):
     for row in rows:
         r=dict(row)
         r['prompt']=r['prompt'][:96]
-        r['parts']=[dict(j) for j in db.execute("""SELECT p.role,j.id,j.engine,j.status,j.resolved_session_id AS sid
-            FROM studio_parts p JOIN jobs j ON p.job=j.id WHERE p.run=? ORDER BY p.position""",(r['id'],))]
+        r['parts']=[groups.public_job(j) for j in db.execute("""SELECT p.role,j.id,j.engine,j.status,j.stop_state,j.native_json,j.resolved_session_id AS sid
+            FROM studio_parts p JOIN jobs j ON p.job=j.id WHERE p.run=? AND p.position>=0 ORDER BY p.position""",(r['id'],))]
         if r['task'] and not r['stage']:continue
+        if r['kind'] in ('parallel','flow'):
+            r.update(run=r['id'],control=groups.describe(db,r))
+            for part in r['parts']:
+                part['can_retry']=r['control']['can_retry'] and part['status']=='cancelled'
+
         if r['result_summary']:r['result_summary']=r['result_summary'][:240]
         runs.append(r)
     count=db.execute('SELECT count(*) FROM studio_notes WHERE root=? AND project=? AND active=1',(key,project)).fetchone()[0]
@@ -300,8 +306,10 @@ def start(api,db,directory,p,origin,room,detail):
 
 
 def combine(db,directory,run,engine,selected,auto=False):
+    if groups.gate(db,run['id']):
+        raise ValueError('请先继续编排，再进行汇总')
     rows=db.execute("""SELECT p.*,j.status FROM studio_parts p JOIN jobs j ON p.job=j.id
-                        WHERE p.run=? ORDER BY p.position""",(run['id'],)).fetchall()
+                        WHERE p.run=? AND p.position>=0 ORDER BY p.position""",(run['id'],)).fetchall()
     if not rows or any(r['status'] in ACTIVE for r in rows):raise ValueError('还有助手正在执行')
     successful=[r['job'] for r in rows if r['role']=='answer' and r['status']=='done']
     if auto:
@@ -325,9 +333,9 @@ def combine(db,directory,run,engine,selected,auto=False):
 def advance(db,jid,directory):
     run=db.execute("""SELECT r.* FROM studio_parts p JOIN studio_runs r ON r.id=p.run
         WHERE p.job=? AND p.role='answer' AND r.summary!=''""",(jid,)).fetchone()
-    if not run:return
+    if not run or groups.gate(db,run["id"]):return
     # The last writer creates the sole summary while holding the job completion transaction.
-    if db.execute("""SELECT 1 FROM studio_parts p JOIN jobs j ON j.id=p.job WHERE p.run=?
+    if db.execute("""SELECT 1 FROM studio_parts p JOIN jobs j ON j.id=p.job WHERE p.run=? AND p.position>=0
                        AND (p.role!='answer' OR j.status!='done')""",(run['id'],)).fetchone():return
     db.execute('SAVEPOINT auto_summary')
     try:
@@ -390,17 +398,20 @@ def prepare_prompt(db,job,text):
 
 
 def report(db,run):
-    jobs=[dict(j) for j in db.execute("""SELECT j.id,j.engine,j.status,j.error,j.resolved_session_id AS sid,
+    controls=dict(run=run['id'],control=groups.describe(db,run)) if run["kind"] in ("flow","parallel") else {}
+    jobs=[groups.public_job(j) for j in db.execute("""SELECT j.id,j.engine,j.status,j.error,j.stop_state,j.native_json,j.resolved_session_id AS sid,
         j.output,j.cwd,j.model,p.position,p.role,p.selected FROM studio_parts p JOIN jobs j ON j.id=p.job
-        WHERE p.run=? ORDER BY p.position""",(run['id'],))]
-    for j in jobs:j['output']=workflow.compact(j['output'] or '',28000)
+        WHERE p.run=? AND p.position>=0 ORDER BY p.position""",(run['id'],))]
+    for j in jobs:
+        j['output']=workflow.compact(j['output'] or '',28000)
+        j['can_retry']=j['status']=='cancelled' and controls.get('control',{}).get('can_retry',False)
     flow={}
     if run['task']:
         row=db.execute("""SELECT t.status stage,t.cwd workspace,t.result_summary,
-            j.output,j.id AS job_id,j.engine FROM tasks t LEFT JOIN jobs j ON j.id=t.job_id
+            j.output,j.id AS job_id,j.engine,j.stop_state,j.native_json FROM tasks t LEFT JOIN jobs j ON j.id=t.job_id
             WHERE t.id=?""",(run['task'],)).fetchone()
         if row:
-            flow=dict(row)
+            flow=groups.public_job(row)
             flow['output']=workflow.compact(flow['output'] or '',28000) if flow['stage']=='done' else ''
     compare=None
     if run['mode']!='shared' and flow.get('stage')!='running' and not any(j['status'] in ACTIVE for j in jobs):
@@ -409,7 +420,7 @@ def report(db,run):
         if parts:
             compare=workspaces.changes(run['origin'] if run['mode']=='copy' else '',json.loads(run['baseline']),parts)
     return dict(ok=True,id=run['id'],prompt=run['prompt'],kind=run['kind'],mode=run['mode'],task=run['task'],
-                anchor=run['anchor'],jobs=jobs,compare=compare,**flow)
+                anchor=run['anchor'],jobs=jobs,compare=compare,**flow,**controls)
 
 
 def handle(api,db,directory,p):

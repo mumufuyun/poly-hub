@@ -34,7 +34,7 @@ try{
   const a=await connect(resolve(base,config.command),config.args,resolve(base,config.cwd),installed?{}:{AGENT_HUB_DATA_DIR:dir});
   const b=await connect(process.execPath,[join(ant,"server/index.mjs"),"--data-dir="+dir],ant);
   const expected=await readFile(join(ant,"ui/dist/app.html"),"utf8");
-const appUri=`ui://agent-hub/app-2.6.0-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.9.0-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
   for(const c of clients){
     const api=await c.listTools();
     assert.deepEqual(api.tools.find(t=>t.name==="app_session_library")?._meta.ui.visibility,["app"]);
@@ -101,6 +101,10 @@ const appUri=`ui://agent-hub/app-2.6.0-${createHash("sha256").update(expected).d
     console.log(c===a?"Codex":"Antigravity",health.version,api.tools.length,"tools",health.engines.length,"assistants, identical UI",Buffer.byteLength(expected));
   }
   if(!installed){
+    const initialImport=await call(a,'app_first_run',{action:'preview',revision:0,engines:['codex']});
+    assert.equal(initialImport.projects.length,1);
+    await call(b,'app_first_run',{action:'finish',revision:0,engines:['codex'],projects:[initialImport.projects[0].id]});
+    assert.equal((await call(a,'app_get_dashboard',{project_id:'all'})).setup.revision,1);
     const invoke=(c,name,args)=>c.callTool({name,arguments:args});
     const success=r=>!r.isError&&r.structuredContent?.ok===true;
     const prefs=await call(a,"app_mention_preferences",{action:"get"});

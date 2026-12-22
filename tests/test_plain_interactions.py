@@ -89,10 +89,10 @@ class PlainInteractions(TestCase):
         context = dict(cwd=str(self.root),sandbox_policy={"type":"workspace-write"},approval_policy="on-request")
         (self.root / ("rollout-"+self.sid+".jsonl")).write_text(json.dumps(dict(type="turn_context",payload=context)))
 
-    def exchange(self, requests, choices, *, owner=False):
+    def exchange(self, requests, choices, *, owner=False, mode="", submitted=True):
         (self.root / "fixture.json").write_text(json.dumps(dict(sid=self.sid,requests=requests,owner=owner)))
         with mock.patch.object(bridge, "launch", side_effect=lambda db,d,jid,cwd: jid):
-            jid = bridge.cmd_dispatch(self.db, str(self.root), dict(engine="codex", session_id=self.sid,
+            jid = bridge.cmd_dispatch(self.db, str(self.root), dict(engine="codex", session_id=self.sid, permission_mode=mode,
                 cwd=str(self.root), project_id="unassigned", prompt=self.prompt))
         cards = []
         with mock.patch.object(worker.ar,"find_bin",return_value=str(self.exe)), \
@@ -118,6 +118,12 @@ class PlainInteractions(TestCase):
         self.assertTrue(log.exists(),job["error"])
         wire = [json.loads(line) for line in log.read_text().splitlines()]
         turns = [m for m in wire if m.get("method") in ("turn/start","thread/queue/add")]
+        if not submitted:
+            self.assertEqual(turns,[])
+            self.assertEqual((rc,job["status"]),(1,"failed"))
+            self.assertFalse(live_input.pending(self.db))
+            self.assertEqual(len(cards),len(choices))
+            return rc,job,cards,[]
         self.assertEqual([m["method"] for m in turns],["thread/queue/add" if owner else "turn/start"],job["error"])
         self.assertEqual(turns[0]["params"]["threadId"],self.sid)
         self.assertEqual(turns[0]["params"]["input"],[dict(type="text",text=self.prompt)])
@@ -195,3 +201,38 @@ class PlainInteractions(TestCase):
         self.assertEqual((rc,job["status"]),(1,"failed"))
         self.assertNotIn("result",replies[0])
         self.assertIn("本轮不符",replies[0]["error"]["message"])
+
+    def test_reject_full_before_start(self):
+        _,job,cards,_=self.exchange([],[("no","")],mode="full",submitted=False)
+        self.assertIn("已拒绝完全访问",job["error"])
+        self.assertEqual(cards[0]["scope"],"turn")
+
+    def test_selected_policy_must_not_fall_back_to_owner_queue(self):
+        _,job,_,_=self.exchange([],[],owner=True,mode="read",submitted=False)
+        self.assertIn("无法应用所选权限",job["error"])
+
+    def test_turn_read_only_policy(self):
+        rc,j,_,_=self.exchange([],[],mode="read")
+        self.assertEqual((rc,j["permission_mode"]),(0,"read"))
+        msgs=[json.loads(line) for line in (self.root/"received.jsonl").read_text().splitlines()]
+        turn,=[m["params"] for m in msgs if m.get("method")=="turn/start"]
+        self.assertEqual(turn["sandboxPolicy"],dict(type="readOnly",networkAccess=False))
+        self.assertEqual(turn["approvalPolicy"],"never")
+        self.assertTrue(next(m for m in msgs if m.get("method")=="thread/resume")["params"]["config"]["features.default_mode_request_user_input"])
+
+    def test_turn_workspace_policy(self):
+        rc,_,_,_=self.exchange([],[],mode="ask")
+        self.assertEqual(rc,0)
+        msgs=map(json.loads,(self.root/"received.jsonl").read_text().splitlines())
+        turn,=[m["params"] for m in msgs if m.get("method")=="turn/start"]
+        self.assertEqual(turn["sandboxPolicy"]["type"],"workspaceWrite")
+        self.assertEqual(turn["approvalPolicy"],"on-request")
+
+    def test_fixture_full_access_requires_distinct_decision(self):
+        rc,_,cards,_=self.exchange([],[("yes","")],mode="full")
+        self.assertEqual(rc,0)
+        self.assertEqual(cards[0]["scope"],"turn")
+        self.assertIn("完全访问",cards[0]["question"])
+        msgs=map(json.loads,(self.root/"received.jsonl").read_text().splitlines())
+        turn,=[m["params"] for m in msgs if m.get("method")=="turn/start"]
+        self.assertEqual(turn["sandboxPolicy"]["type"],"dangerFullAccess")

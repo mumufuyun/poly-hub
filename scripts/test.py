@@ -10,6 +10,7 @@ def run(*cmd):
 def seed(home):
     base=home/'.codex'
     base.mkdir(exist_ok=True)
+    (home/'sample').mkdir(exist_ok=True)
     file=base/'example.jsonl'
     messages=[dict(type="response_item",payload=dict(type="message",role=role,content=role+str(i)))
               for i in range(12) for role in ("user","assistant")]
@@ -18,7 +19,7 @@ def seed(home):
         db.execute("""CREATE TABLE threads(id PRIMARY KEY,name,title,cwd,updated_at,archived,rollout_path,
             first_user_message,preview,thread_source,originator,model,reasoning_effort)""")
         db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("sample-thread","","Example",str(home),1701000000,0,str(file),"Sample","Preview","user","desktop","demo","medium"))
+            ("sample-thread","","Example",str(home/'sample'),1701000000,0,str(file),"Sample","Preview","user","desktop","demo","medium"))
 
 with TemporaryDirectory(prefix="poly-smoke-") as tmp:
     home=Path(tmp).resolve()
@@ -30,5 +31,6 @@ with TemporaryDirectory(prefix="poly-smoke-") as tmp:
     for name in ["check_ui.cjs","sidebar.cjs","library.cjs","hot-state.mjs","navigation.cjs","reading.cjs","submission.cjs","references.mjs","locations.mjs"]:
         run("node","tests/"+name)
     run("node","deepseek/tests/independent.mjs")
+    run("node","scix/tests/flow.mjs")
     seed(home)
     run("node","tests/pair.mjs","build/codex/plugins/agent-hub","build/antigravity")

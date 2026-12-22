@@ -27,7 +27,7 @@ class Capabilities(TestCase):
                 self.assertFalse(set(cmd)&{"--sandbox","--mode","--agent-file","--disable-slash-commands",
                   "--approval-policy","--permission-mode","-m","--model","-c","--auto","-y"})
         self.assertIn("--json",self.command("deepseek"))
-        self.assertIn("stream-json",self.command("kimi"))
+        self.assertEqual(["kimi","acp"],self.command("kimi"))
     def test_typed_stream(self):
         s=dispatch_events.DeepSeekStream("")
         for event in [dict(type="session",sessionId="session-abc"),dict(type="thinking",text="private"),

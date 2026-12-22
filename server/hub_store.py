@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import time
 import sqlite3
 import sys
 import re
@@ -98,6 +99,9 @@ _COLUMNS = {
         ("return_job_id", "TEXT NOT NULL DEFAULT ''"),
         ("step_index", "INTEGER DEFAULT -1"),
         ("worker_pid", "INTEGER DEFAULT NULL"),
+        ("stop_state", "TEXT NOT NULL DEFAULT ''"),
+        ("stop_requested_at", "REAL NOT NULL DEFAULT 0"),
+        ("permission_mode", "TEXT NOT NULL DEFAULT ''"),
         ("native_json", "TEXT NOT NULL DEFAULT ''"),
         ("round_no", "INTEGER DEFAULT 0"),
         ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
@@ -209,6 +213,9 @@ def migrate_taxonomy_v4(conn: sqlite3.Connection) -> None:
         if ver in ("", "1"):
             # Automatic initialization must not delete existing custom projects.
             conn.execute("INSERT OR IGNORE INTO meta (key,value) VALUES ('initial_scan_done',?)",(ts,))
+        if not ver and not any(conn.execute("SELECT 1 FROM "+table+" LIMIT 1").fetchone()
+                               for table in ("projects", "jobs", "tasks", "poly_rooms")):
+            conn.execute("""INSERT OR IGNORE INTO meta(key,value) VALUES('setup.v1','{"revision":0}')""")
         _upsert_preset_rows(conn, ts, preserve=True)
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('taxonomy_version', '4')")
 
@@ -235,6 +242,8 @@ def open_db(data_dir: str | Path | None = None) -> sqlite3.Connection:
         poly.init_parallel(conn)
         steer.init(conn)
         turns.init(conn)
+        import group_control
+        group_control.init(conn)
         return conn
     except BaseException:
         conn.close()
@@ -520,7 +529,8 @@ def row_to_job(row: sqlite3.Row) -> dict:
     native = job.pop("native_json", "")
     if native and json.loads(native).get("phase") not in ("input","answered"):
         state = json.loads(native)
-        job["native_delivery"] = {k:state[k] for k in ("phase","reason","token") if k in state}
+        if job.get("status")=="running" and state.get("phase")=="active":job["stop_state"]="external"
+        job["native_delivery"] = {k:state[k] for k in ("phase","reason","token","waiting") if k in state}
     if job.get("engine")=="agy" and job.get("status")=="failed" and job.get("error","").startswith("Third-party quota reached."):
         job["error"]="Antigravity 第三方模型额度已用尽。可改选可用的 Gemini 模型，或等待额度恢复。"
     if (job.get("engine")=="codex" and job.get("status")=="failed" and job.get("session_id")
@@ -570,6 +580,11 @@ def is_pid_alive(pid: int | None) -> bool:
 
 def reconcile_stale_jobs(conn: sqlite3.Connection) -> None:
     """Mark jobs whose worker process exited unexpectedly as failed."""
+    if conn.execute("SELECT 1 FROM jobs WHERE status='running' AND stop_state='stopping' AND stop_requested_at<? LIMIT 1",(time.time()-12,)).fetchone():
+        own=not conn.in_transaction
+        conn.execute("""UPDATE jobs SET stop_state='unconfirmed',attention_message='停止未确认，请核对原会话'
+                        WHERE status='running' AND stop_state='stopping' AND stop_requested_at<?""",(time.time()-12,))
+        if own:conn.commit()
     rows = conn.execute(
         "SELECT id, pid, worker_pid, task_id, created_at, native_json FROM jobs WHERE status IN ('queued', 'running')"
     ).fetchall()
@@ -601,6 +616,7 @@ def reconcile_stale_jobs(conn: sqlite3.Connection) -> None:
             """
             UPDATE jobs
                SET status = 'failed',
+                   stop_state=CASE WHEN stop_state!='' THEN 'unconfirmed' ELSE '' END,
                    dispatch_state = 'unknown',
                    attention_kind = 'unknown_delivery',
                    attention_message = ?,

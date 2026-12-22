@@ -10,9 +10,13 @@ import time
 import uuid
 
 import codex_native as queue
+import execution_control as control
 import steer
-from live_input import ask
+from live_input import ask, check_stop
 from codex_native import NativeError
+
+
+INTERRUPT_WAIT = 6.0
 
 
 def client_version():
@@ -122,6 +126,9 @@ class Session:
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding="utf-8",
             errors="replace",start_new_session=True)
         self.sid=self.turn=""
+        self.stop_id=""
+        self.stop_deadline=None
+        self.terminal=False
         self.sent=False
         self.denied=False
         self.items={}
@@ -152,12 +159,27 @@ class Session:
         self.reader.join(1)
         self.proc.stdout.close()
 
+    def poll_stop(self):
+        # Only the connection which submitted this exact turn may interrupt
+        # it. A successful RPC response does not imply a stopped turn.
+        if not self.stop_id:
+            if not control.requested(self.db,self.jid):return
+            self.stop_id=str(uuid.uuid4())
+            self.stop_deadline=time.monotonic()+INTERRUPT_WAIT
+            self.send(id=self.stop_id,method="turn/interrupt",params={
+                "threadId":self.sid,"turnId":self.turn})
+        elif self.stop_deadline is not None and time.monotonic()>=self.stop_deadline:
+            control.uncertain(self.db,self.jid,"Codex 暂未确认中断，仍在跟踪本轮")
+            self.stop_deadline=None
+
     def event(self,end,channel=None):
         while time.monotonic()<end:
             if queue.read(self.db,self.jid) is None:raise NativeError("任务已取消")
+            if channel:self.poll_stop()
+            elif not self.sent:check_stop(self.db,self.jid)
             try:msg=self.q.get(timeout=.16 if channel else .6)
             except Empty:
-                if channel and not self.denied:
+                if channel and not self.denied and not self.stop_id:
                     prompt=channel.claim()
                     if prompt:
                         self.steer_id=str(uuid.uuid4())
@@ -196,7 +218,7 @@ class Session:
                 if q.get("isSecret"):raise NativeError("请在原生端输入敏感内容")
                 opts=q.get("options") or []
                 answer=ask(self.db,self.jid,q["question"],"\n".join(x["label"]+" · "+x.get("description","") for x in opts),
-                           options=[x["label"] for x in opts],kind="ask")
+                           options=[x["label"] for x in opts],kind="ask",fixed=bool(opts) and q.get("isOther") is False)
                 if answer is None:raise NativeError("用户已拒绝")
                 answers[q["id"]]={"answers":[answer]}
             return dict(answers=answers)
@@ -217,6 +239,9 @@ class Session:
                 detail="服务：%s\n%s\n挑战：%s\n请在原生助手中完成设备验证。"%(server,message,p.get("challenge") or "")
                 return {"action":"accept"} if ask(self.db,self.jid,"确认已在原生助手完成设备验证？",detail) else {"action":"decline"}
             schema=p.get("requestedSchema") or {}
+            import live_input
+            form=live_input.form(self.db,self.jid,p,server)
+            if form is not None:return form
             detail="服务：%s\n%s\n请按下面的 JSON Schema 返回对象。\n%s"%(server,message,
                 json.dumps(schema,ensure_ascii=False,indent=2)[:120000])
             answer=ask(self.db,self.jid,"原生 MCP 请求补充信息",detail,kind="ask")
@@ -292,6 +317,15 @@ class Session:
         params=dict(threadId=self.sid,input=[dict(type="text",text=prompt)],clientUserMessageId=str(uuid.uuid4()))
         if model:params["model"]=model
         if effort:params["effort"]=effort
+        params.update(getattr(self,"policy_override",{}))
+        # Mark dispatch before writing the prompt. A simultaneous stop must
+        # wait for this connection's receipt, never assume it was unsent.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            check_stop(self.db,self.jid)
+            if not self.db.execute("""UPDATE jobs SET dispatch_state='submitted',
+                delivery_attempt=delivery_attempt+1 WHERE id=? AND status='running'""",
+                (self.jid,)).rowcount:raise NativeError("本轮已结束")
         self.sent=True
         self.turn=self.rpc("turn/start",**params)["turn"]["id"]
         self.steer_id=""
@@ -307,6 +341,11 @@ class Session:
         while True:
             msg=self.event(end,channel)
             method=msg.get("method","")
+            if self.stop_id and not method and msg.get("id")==self.stop_id:
+                if "error" in msg and self.stop_deadline is not None:
+                    control.uncertain(self.db,self.jid,"Codex 未接受中断，仍在跟踪本轮")
+                    self.stop_deadline=None
+                continue
             if self.steer_id and not method and msg.get("id")==self.steer_id:
                 self.steer_id=""
                 if "error" in msg:
@@ -318,7 +357,15 @@ class Session:
                 continue
             p=msg.get("params") or {}
             if "id" in msg and method:
-                try:reply=self.request(method,p)
+                try:
+                    check_stop(self.db,self.jid)
+                    reply=self.request(method,p)
+                    check_stop(self.db,self.jid)
+                except control.Interrupted:
+                    # Cancel the live turn instead of approving, declining or
+                    # submitting made-up input to an outstanding native request.
+                    self.poll_stop()
+                    continue
                 except NativeError as exc:
                     self.send(id=msg["id"],error={"code":-32601,"message":str(exc)})
                     raise
@@ -330,6 +377,9 @@ class Session:
                 if method=="item/completed" and item["type"]=="agentMessage" and item.get("phase") in ("final_answer",None):
                     final=item.get("text","")
             if method=="turn/completed" and p["turn"]["id"]==self.turn:
+                self.terminal=True
+                if p["turn"]["status"]=="interrupted":
+                    raise control.Interrupted("Codex 已停止本轮")
                 if self.denied:raise NativeError("用户已拒绝原生操作，请核对已完成部分")
                 if p["turn"]["status"]!="completed":
                     raise NativeError((p["turn"].get("error") or {}).get("message","原生会话执行未完成")[:500])
@@ -339,6 +389,8 @@ class Session:
 
 def execute(db,job,exe,sid,prompt,model,effort,dirs,interactive=True,network_required=False):
     jid=job["id"]
+    mode=dict(job).get("permission_mode","")
+    check_stop(db,jid)
     session=Session(exe,job["cwd"],db,jid)
     owner=False
     try:
@@ -346,9 +398,12 @@ def execute(db,job,exe,sid,prompt,model,effort,dirs,interactive=True,network_req
             session.rpc("initialize",clientInfo=dict(name="poly_hub",version=client_version()),capabilities=dict(experimentalApi=True))
             session.send(method="initialized")
         except (NativeError,KeyError,OSError):
-            if sid:raise NativeError("无法核对原生配置，本次未提交。请在 Codex 中继续。")
+            check_stop(db,jid)
+            if sid or mode:raise NativeError("无法核对原生配置，本次未提交。请在 Codex 中继续。")
             raise NoServer()
-        params=dict(cwd=job["cwd"])
+        # Enable questions for this app-server session only. Codex Default
+        # otherwise answers request_user_input itself with "unavailable".
+        params=dict(cwd=job["cwd"],config={"features.default_mode_request_user_input":True})
         if dirs:params["runtimeWorkspaceRoots"]=list(dict.fromkeys([job["cwd"],*dirs]))
         if model:params["model"]=model
         if sid:
@@ -389,12 +444,28 @@ def execute(db,job,exe,sid,prompt,model,effort,dirs,interactive=True,network_req
             if sid and delta and session.rpc("thread/queue/list",threadId=sid,limit=1)["data"]:
                 raise NativeError(queue.BUSY)
             if queue.read(db,jid) is None:raise NativeError("已取消，本次未发送")
+            if mode=="read":
+                session.policy_override=dict(approvalPolicy="never",sandboxPolicy=dict(type="readOnly",networkAccess=False))
+            elif mode=="ask":
+                session.policy_override=dict(approvalPolicy="on-request",sandboxPolicy=dict(
+                    type="workspaceWrite",writableRoots=[job["cwd"],*dirs],networkAccess=False))
+            elif mode=="full":
+                detail="本轮将允许访问工作区外文件及网络，命令无需逐项确认。仅在信任本次指令时继续。\n"+job["cwd"]+"\n"+prompt
+                if not ask(db,jid,"允许本轮完全访问？",detail,scope="turn"):
+                    raise NativeError("已拒绝完全访问，未发送指令")
+                session.policy_override=dict(approvalPolicy="never",sandboxPolicy=dict(type="dangerFullAccess"))
+            elif mode:raise NativeError("权限模式无效")
             return session.sid,session.run(prompt,model,effort)
     except (ValueError,TypeError,KeyError,AttributeError,OSError,NativeError) as exc:
+        if not session.sent:check_stop(db,jid)
+        elif not session.terminal and control.requested(db,jid):
+            raise control.Unconfirmed("Codex 连接异常，未收到本轮停止回执，请核对原会话") from exc
         message=str(exc) if isinstance(exc,(NativeError,ValueError)) else "原生连接异常"
         raise NativeError(message+("。已提交过请求，请先在原会话核对，未重发。" if session.sent else "")) from exc
     finally:
         session.close()
     # Only the typed pre-submission writer conflict can reach this path.
+    check_stop(db,jid)
+    if mode:raise NativeError("Codex 原客户端持有会话，无法应用所选权限，未发送。请在原会话设置权限或另开会话。")
     previous=dict(job,session_id=sid)
     return sid,queue.deliver(db,previous,exe,prompt,model,effort,dirs,inline=interactive)

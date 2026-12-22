@@ -2,9 +2,23 @@
 
 Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions together by project. Switch the assistant for the next turn, or use `@` to delegate steps while keeping the original assistant in charge of the conversation.
 
-[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [2.5.1 offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v2.5.1/Poly-Hub-Preview-2.5.1.zip) · [MIT](LICENSE)
+[中文](README.md) · [Installation details](docs/install.md) · [Development](CONTRIBUTING.md) · [2.9.0 pre-release](https://github.com/mumufuyun/poly-hub/releases/tag/v2.9.0-rc.1) · [Offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/Poly-Hub-Preview-2.9.0.zip) · [MIT](LICENSE)
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
+
+## Try 2.9.0
+
+| Download | First step | Requirements |
+| --- | --- | --- |
+| [Offline preview](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/Poly-Hub-Preview-2.9.0.zip) | Unzip and open `Poly-Hub-Preview.html` in a browser. All data and actions are simulated. | No account or installation required |
+| [Mac app](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/Poly-Hub-2.9.0-macOS.zip) | Unzip and open `Poly Hub.app` on Apple silicon or Intel. | macOS 14+, Node.js 22+, Python 3.9+ |
+| [Bohrium Science Space plugin](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/local-poly-hub-2.9.0.tgz) | In the Mac desktop app, choose 智能体广场 → 插件 → 添加插件 → 安装本地插件, select the TGZ file and enable it. | Python 3.9+ and either a compatible host brain-node or Node.js 22+ |
+
+The [v2.9.0-rc.1 pre-release](https://github.com/mumufuyun/poly-hub/releases/tag/v2.9.0-rc.1) ships the app and plugin as version 2.9.0. Both include the local Poly Hub service. The Mac app is ad hoc signed and has not been notarized by Apple. macOS may block it. Before upgrading, save drafts, let tasks finish, close the old version and [back up your data](docs/install.md#本地数据). Avoid running different versions against the same database.
+
+Install and sign in to at least one assistant for real tasks. On a fresh profile select assistants, choose **查找项目** and confirm the folders you want to see. **从空白开始** leaves native history out. Existing profiles keep their projects. Codex and Antigravity support a login status check. Verify the other assistants in their original clients. See [setup](docs/install.md) for history scope, SciX and desktop builds.
+
+You can answer questions, approve actions, send follow-ups and pause or resume workflows. Available controls depend on the assistant and connection. Some requests can only be handled in the original client.
 
 ## 2.6.0
 
@@ -14,7 +28,7 @@ Select **回复** under an answer to continue in the native session that produce
 
 The sidebar groups main and independent native sessions by project. Expand a main conversation to see its linked sessions. Edit or withdraw queued messages while a session is busy.
 
-## Try it
+## Build from source
 
 Poly Hub has a Chinese interface. Development and installation have been tested on macOS. Use Node.js 22+, npm, Python 3.9+ and the signed-in CLIs for the assistants you want to run.
 

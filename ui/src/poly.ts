@@ -1,3 +1,4 @@
+import {stopping} from "./execution";
 import {coordination,type Coordination} from "./mentions";
 import {keepTarget} from "./controls";
 import {byId,engineIcon,html,icon,markdown,paint,userText} from "./markup";
@@ -8,7 +9,7 @@ import type {Row} from "./transcript";
 import {engineIds,engines,shortNames,type Engine,type Session,type Dashboard,type Job,type TaskLink} from "./model";
 
 export type Participant={key:string;engine:Engine;label:string;ack:number;last:number;step?:boolean;viewOnly?:boolean;failed?:boolean;clock?:string;linked?:boolean;unavailable?:boolean};
-export type Entry=ForkLink & {can_continue?:boolean;excluded?:boolean;native_delivery?:Job["native_delivery"];coordination?:Coordination;seq:number;native:string;engine:Engine;prompt:string;reply:string;job?:string;task_id?:string;
+export type Entry=ForkLink & {stop_state?:Job["stop_state"];can_continue?:boolean;excluded?:boolean;native_delivery?:Job["native_delivery"];coordination?:Coordination;seq:number;native:string;engine:Engine;prompt:string;reply:string;job?:string;task_id?:string;
   reply_to?:number[];reply_sources?:Source[];anchor_seq?:number;anchor_used?:boolean;
   status:Job["status"];kind:"native"|"origin"|"say"|"call";context_mode?:string;model?:string;reasoning_effort?:string;
   execution?:{engine:Engine;session:string;job?:string;status:Job["status"];trace_available?:boolean}};
@@ -41,8 +42,9 @@ function runLine(e:Entry,room:Room){
   const state=step?.status||e.status;
   const target=step?(step.sid?engine+":"+step.sid:""):hasThread(e,room)?e.native:"";
   const model=[step?.model||(!step&&e.model),step?.reasoning_effort||(!step&&e.reasoning_effort)].filter(Boolean).join(" · ");
-  const caption=phase?deliveryCaptions[phase]:state==="queued"?"等待执行":"执行中";
-  const label=step?.task&&state==="running"?step.task:caption;
+  const caption=e.native_delivery?.waiting??(phase?deliveryCaptions[phase]:state==="queued"?"等待执行":"执行中");
+  const status=step?.stop_state||e.stop_state;
+  const label=phase==="withdraw"?caption:stopping(status)||(step?.task&&state==="running"?step.task:caption);
   const controls="run-details-"+e.seq;
   const external=phase==="active";
   return html`<div class="poly-answer" data-seq="${e.seq}">
@@ -54,7 +56,7 @@ function runLine(e:Entry,room:Room){
           <span class="run-caption clip" role="status">${label}</span>${icon("right",14)}
         </button>
         ${id&&html`<div class="turn-actions" data-turn-job="${id}" data-turn-title="${(step?.task||e.prompt).slice(0,80)}"
-          data-turn-stop="${phase==="withdraw"?"":e.job||id}" data-native-stop="${String(external)}" data-turn-after="${e.job||id}"
+          data-turn-stop="${phase==="withdraw"?"":e.job||id}" data-native-stop="${String(external)}" data-stop-state="${status}" data-stop-group="${e.coordination?.control?.can_stop?e.coordination.run:""}" data-turn-after="${e.job||id}"
           data-stop-label="${phase==="pending"||phase==="submitting"?"撤回":""}" data-turn-active></div>`}
       </div>
       <div id="${controls}" class="run-details" hidden>
@@ -77,7 +79,7 @@ function replies(e:Entry,room:Room){
   const step=e.coordination?.steps[0];
   const delegateActive=e.coordination?.steps.length===1&&step?.job&&["queued","running","waiting"].includes(step.status);
   if(working&&phase!=="confirm"&&(!e.coordination||
-    (delegateActive&&e.coordination.phase==="working"&&step?.status!=="waiting"&&!step?.error&&!step?.denied&&!step?.retry?.length))){
+    (delegateActive&&(!e.coordination.control||e.coordination.control.state==="running")&&e.coordination.phase==="working"&&step?.status!=="waiting"&&!step?.error&&!step?.denied&&!step?.retry?.length))){
     return runLine(e,room);
   }
   const stopLabel=phase==="pending"||phase==="submitting"?"撤回":
@@ -97,12 +99,12 @@ function replies(e:Entry,room:Room){
       ${contextLabel&&html`<span class="poly-context" title="${contextLabel}">${contextLabel}</span>`}
       ${modelLabel&&html`<span class="poly-model clip" title="${modelLabel}">${modelLabel}</span>`}
       ${e.can_continue&&html`<button class="resume-original" data-action="continue-stopped" data-id="${e.job}">${icon("right",12)} 继续原指令</button>`}
-      ${e.fork_job_id?forkLink(e):e.status==="failed"&&html`<button data-action="job" data-id="${e.job}">执行失败 ${icon("right",12)}</button>`}
-      ${e.status==="cancelled"&&html`<span>已停止</span>`}
+      ${e.fork_job_id?forkLink(e):e.status==="failed"&&html`<button data-action="job" data-id="${e.job}">${stopping(e.stop_state)||"执行失败"} ${icon("right",12)}</button>`}
+      ${e.status==="cancelled"&&!e.coordination&&html`<span>已停止</span>${!e.can_continue&&hasThread(e,room)&&e.job&&html`<button class="resume-original" type="button" data-action="draft-continue" title="回到原会话编辑后继续" data-id="${e.job}">${icon("play",12)}继续</button>`}`}
     </div>`}
     ${e.job&&html`<div class="turn-actions" data-turn-job="${e.job}" data-turn-title="${e.prompt.slice(0,80)}"
       data-turn-stop="${phase==="withdraw"?"":e.job}" data-stop-label="${stopLabel}" data-native-stop="${String(phase==="active")}"
-      data-turn-confirm="${phase==="confirm"?e.job:""}" ${working&&!delegateActive&&"data-turn-active"}></div>`}
+      data-stop-state="${e.stop_state}" data-turn-confirm="${phase==="confirm"?e.job:""}" ${working&&!delegateActive&&(!e.coordination?.control||e.stop_state==="external")&&"data-turn-active"}></div>`}
     ${!e.fork_job_id&&e.reply&&html`<div class="prose assistant" data-anchor="${e.status==="done"?"p:"+e.seq+":a":""}">${markdown(e.reply)}</div>`}
     ${room.reply_version===1&&quotable(e)&&replyAction(e)}
   </div>`;

@@ -52,7 +52,14 @@ export async function buildWindow(source,plugin,version,iconFile){
     run("/usr/bin/plutil",["-convert","xml1","-o",join(contents,"Info.plist"),manifest]);
     const main=join(tmp,"main.swift");
     await copyFile(join(source,"codex/Window.swift"),main);
-    run("/usr/bin/swiftc",["-swift-version","5","-O",main,join(source,"codex/NativeRelease.swift"),"-o",executable]);
+    // Keep the Mach-O deployment target in sync with LSMinimumSystemVersion.
+    const arch=process.arch==="arm64"?"arm64":"x86_64";
+    const buildFor=(a,file)=>run("/usr/bin/swiftc",["-target",a+"-apple-macosx14.0",
+      "-swift-version","5","-O",main,join(source,"codex/NativeRelease.swift"),"-o",file]);
+    if(process.env.POLY_HUB_UNIVERSAL==="1"){
+      for(const a of ["arm64","x86_64"])buildFor(a,join(tmp,a));
+      run("/usr/bin/lipo",["-create",join(tmp,"arm64"),join(tmp,"x86_64"),"-output",executable]);
+    }else buildFor(arch,executable);
     run("/usr/bin/codesign",["--force","--sign","-","--timestamp=none",bundle]);
     run("/usr/bin/codesign",["--verify","--strict",bundle]);
   }finally{await rm(tmp,{recursive:true,force:true})}

@@ -19,7 +19,7 @@ export class App {
   }
   private place=()=>{
     if(this.status.hidden)return;
-    const target=document.querySelector("#confirm[open]") || document.querySelector("#modal[open]") ||
+    const target=document.querySelector("#first-run[open]") || document.querySelector("#confirm[open]") || document.querySelector("#modal[open]") ||
       document.querySelector("#drawer[open]") ||
       document.getElementById("main")?.inert && document.getElementById("sidebar") ||
       document.getElementById("main");
@@ -34,7 +34,7 @@ export class App {
     this.status.hidden=link.online&&!link.uncertain;
     this.status.setAttribute("aria-busy",String(link.retrying));
     this.label.textContent=link.online?"上次操作结果尚未确认，请先核对执行记录。":
-      link.retrying?"正在重新连接本机服务…":"本机服务已断开，草稿仍在此窗口。";
+      link.retrying?"正在重新连接本机服务…":"本机服务已断开，请检查 Node.js 22+ 和 Python 3.9+。草稿仍在此窗口。";
     this.action.hidden=link.retrying;
     this.action.disabled=false;
     this.action.textContent=link.online?"知道了":"重新连接";

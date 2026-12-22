@@ -111,6 +111,10 @@ class Shared(unittest.TestCase):
                 def capture(**kw):
                     cmd,error=original(**kw)
                     self.assertIsNone(error)
+                    if engine=="kimi":
+                        self.assertEqual(cmd,["/no/real/cli","acp"])
+                        self.assertEqual(kw["prompt"],raw)
+                        self.assertEqual(kw["session_id"],sid)
                     args.extend(cmd)
                     return [],"end test before launching CLI"
                 with patch.object(worker.ar,"find_session_by_ref",return_value=[]), \
@@ -118,8 +122,9 @@ class Shared(unittest.TestCase):
                      patch.object(worker,"host_feishu_material") as prefetch, \
                      patch.object(worker,"build_command",side_effect=capture):
                     self.assertEqual(worker.run_job(self.tmp,j["id"]),1)
-                self.assertEqual(args.count(raw),1)
-                self.assertIn(sid,args)
+                if engine!="kimi":
+                    self.assertEqual(args.count(raw),1)
+                    self.assertIn(sid,args)
                 prefetch.assert_not_called()
 
     def test_saved_note_delta_is_delivered_only_after_success_and_never_on_native(self):

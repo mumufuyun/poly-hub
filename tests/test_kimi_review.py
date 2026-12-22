@@ -21,7 +21,7 @@ class KimiReview(TestCase):
         profile=Path(cmd[cmd.index("--agent-file")+1]).read_text()
         self.assertIn("tools: [Read, Glob, Grep]",profile)
         self.assertIn("disallowedTools: [Bash, Edit, Write",profile)
-        self.assertEqual(self.command("existing","execute")[0],["kimi","--output-format","stream-json","-m","test-model","-S","existing","-p","测试"])
+        self.assertEqual(self.command("existing","execute")[0],["kimi","acp"])
         self.assertEqual(self.command("existing")[0],[])
         with mock.patch.object(Path,'is_file',return_value=False):
             self.assertEqual(self.command()[0],[])

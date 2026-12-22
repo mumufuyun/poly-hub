@@ -1,0 +1,20 @@
+// Run after npm run build. Never alter an installed copy or require a Codex profile.
+import {buildWindow} from '../codex/app.mjs';
+import {execFileSync} from 'node:child_process';
+import {cp,mkdir,readFile,rename,mkdtemp} from 'node:fs/promises';
+import {resolve,join} from 'node:path';
+const source=process.cwd();
+const base=resolve('build/codex/plugins/agent-hub');
+const {version}=JSON.parse(await readFile(join(base,'.codex-plugin/plugin.json')));
+const stage=await mkdtemp(resolve('build/desktop-'));
+const tree=['assets','bin','ui','server','LICENSE','.mcp.json','.codex-plugin'];
+for(const dir of tree)await cp(join(base,dir),join(stage,dir),{recursive:true,filter:p=>!p.includes('__pycache__')});
+await buildWindow(source,stage,version);
+const bundle=join(stage,'Poly Hub.app');
+const target=join(bundle,'Contents/Resources/runtime');
+await mkdir(target,{recursive:true});
+for(const name of tree)await rename(join(stage,name),join(target,name));
+const exec=(cmd,args)=>execFileSync(cmd,args,{stdio:'inherit'});
+exec('/usr/bin/codesign',['--force','--sign','-','--timestamp=none',bundle]);
+exec('/usr/bin/codesign',['--verify','--strict',bundle]);
+console.log('Desktop build:',bundle);

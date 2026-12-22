@@ -1,22 +1,23 @@
 import {html, byId, icon, engineIcon, paint, markdown} from "./markup";
 import {engines, jobStates, type Engine, type Detail, type Job} from "./model";
 import {configure, choiceChanged, selection, modelControls, type Catalog} from "./controls";
+import {controlGroup,groupButtons,groupLabel,openOwner,stopping,type Confirm,type Group} from "./execution";
 import {engineOptions} from "./views";
 import {FlowEditor} from "./workflows";
 import {MessageMenu} from "./message-menu";
 import {sessionTitle} from "./forks";
 
-type Part={id:string;selected?:string;engine:Engine;role:string;status:Job["status"];sid:string;output:string;error:string;cwd:string;model:string};
-type Run={id:string;prompt:string;kind:"parallel"|"flow"|"branch";parts:Part[];task?:string;stage?:string;result_summary?:string;mode:string};
+type Part={id:string;can_retry?:boolean;stop_state?:Job["stop_state"];selected?:string;engine:Engine;role:string;status:Job["status"];sid:string;output:string;error:string;cwd:string;model:string};
+type Run=Group&{id:string;prompt:string;kind:"parallel"|"flow"|"branch";parts:Part[];task?:string;stage?:string;result_summary?:string;mode:string};
 type Note={id:number;created:string;category:string;content:string;source:string;replaces?:number;active:boolean};
 type Notes={notes:Note[];history:{seq:number;engine:Engine;prompt:string;reply:string}[]};
-type Report=Run&{workspace?:string;output?:string;job_id?:string;engine?:Engine;anchor:string;jobs:Part[];compare?:{total:number;conflicts:number;files:{path:string;overlap:boolean;conflict:boolean;source_changed:boolean;parts:string[]}[];warnings:string[]}};
+type Report=Run&{stop_state?:Job["stop_state"];workspace?:string;output?:string;job_id?:string;engine?:Engine;anchor:string;jobs:Part[];compare?:{total:number;conflicts:number;files:{path:string;overlap:boolean;conflict:boolean;source_changed:boolean;parts:string[]}[];warnings:string[]}};
 export type Overview={runs:Run[];count:number;parent?:{root:string;id:string}};
-type Hooks={tool:<T>(name:string,args:Record<string,unknown>)=>Promise<T>;refresh:()=>Promise<void>;
+type Hooks={confirm:Confirm;tool:<T>(name:string,args:Record<string,unknown>)=>Promise<T>;refresh:()=>Promise<void>;
   notice:(text:string)=>void;visit:(key:string)=>Promise<void>;job:(id:string)=>Promise<void>;trace:(id:string)=>void};
 type Mode="flow"|"parallel"|"branch"|"notes"|"list";
 const labels={flow:"编排",parallel:"并行",branch:"从这里创建分支",notes:"长期记忆",list:"协作记录"};
-const running=(p:Part)=>p.status==="queued"||p.status==="running";
+const running=(p:Part)=>p.status==="queued"||p.status==="running"||p.status==="waiting";
 const q=<T extends HTMLElement=HTMLElement>(id:string)=>byId<T>("co-"+id);
 const val=(id:string)=>q<HTMLInputElement>(id).value;
 const btn=(action:string,label:string,id="",style="")=>html`<button type="button" data-do="${action}" data-key="${id}" class="${style}">${label}</button>`;
@@ -37,7 +38,7 @@ function rows(runs:Run[],inline=false){
     return html`<button class="co-run" data-do="report" data-key="${r.id}">
      <span class="co-kind">${answer?engineIcon(answer.engine,15):labels[r.kind]}</span>
      <span class="clip">${r.prompt}</span>
-     <span class="co-status ${working?"busy":failed?"bad":""}">${working?"进行中":failed?"有失败":stop?"已停止":r.kind==="flow"?"已完成":r.parts.some(j=>j.role==="summary")?"已汇总":"查看结果"}${icon("right",13)}</span>
+     <span class="co-status ${working?"busy":failed?"bad":""}">${groupLabel(r.control)||(working?"进行中":failed?"有失败":stop?"已停止":r.kind==="flow"?"已完成":r.parts.some(j=>j.role==="summary")?"已汇总":"查看结果")}${icon("right",13)}</span>
     </button>`
   })}`;
 }
@@ -314,24 +315,25 @@ export class Studio{
     const data=await this.call<Report>("report",{run:id});
     if(rev!==this.epoch||!this.dialog.open)return;
     const old=this.result;
-    const active=data.stage==="running"||data.jobs.some(running);
+    const active=data.stage==="running"||data.jobs.some(running)||!!data.control&&["running","stopping","paused","blocked","unconfirmed"].includes(data.control.state);
     this.result=data;
     if(JSON.stringify(old)!==JSON.stringify(data)){
       const diff=data.compare;
       const checked=[...this.dialog.querySelectorAll<HTMLInputElement>("input:checked")].map(e=>e.value);
       const summ=document.getElementById("co-summary") as HTMLSelectElement|null;
       const available=data.jobs.filter(j=>j.role==="answer"&&j.status==="done");
-      q("body").innerHTML=html`<div class="row">${btn("records","返回协作记录")}</div>
+      q("body").innerHTML=html`<div class="row group-head">${btn("records","返回协作记录")}${data.control&&html`<small role="status">${groupLabel(data.control)}</small>${groupButtons(data.run||id,data.control,true)}`}</div>
         <h3>${data.prompt}</h3>${data.anchor?html`<blockquote>${data.anchor}</blockquote>`:""}
         ${data.task?html`<div class="prose" data-ref-cwd="${data.workspace}">${markdown(data.output||data.result_summary||"")}</div>
-          <div class="row">${btn("trace","查看步骤与执行结果",data.task)}${data.output?btn("quote","引用到输入框",data.job_id):""}</div>
+          <div class="row">${data.control&&data.job_id&&data.stage==="running"&&html`${stopping(data.stop_state)||(data.stop_state==="external"?btn("open-owner","打开原会话",data.job_id):btn("group-stop_step","停止此步",data.job_id))}`}${btn("trace","查看步骤与执行结果",data.task)}${data.output?btn("quote","引用到输入框",data.job_id):""}</div>
           <details><summary>工作目录</summary><code>${data.workspace}</code></details>`:""}
         <div class="co-grid">${data.jobs.map(j=>html`<article class="co-result ${j.role}"><div class="row">
          ${j.role==="answer"&&j.status==="done"&&data.kind==="parallel"?html`<input type="checkbox" aria-label="选取 ${engines[j.engine]} 的结果" value="${j.id}" ${(!old||!old.jobs.some(x=>x.id===j.id&&x.status==="done")||checked.includes(j.id))&&html`checked`}>`:""}
-          ${engineIcon(j.engine,17)}<b>${engines[j.engine]}${j.role==="summary"?" · 汇总":""}</b><small>${jobStates[j.status]}</small></div>
+          ${engineIcon(j.engine,17)}<b>${engines[j.engine]}${j.role==="summary"?" · 汇总":""}</b><small>${stopping(j.stop_state)||jobStates[j.status]}</small></div>
           ${j.model?html`<small>${j.model}</small>`:""}
           <div class="prose" data-ref-cwd="${j.cwd}">${markdown(j.output||j.error||"")}</div>
-          <div class="row">${running(j)?btn("stop","停止",j.id):""}${j.sid?btn("visit","进入会话",j.engine+":"+j.sid):""}
+          <div class="row">${running(j)&&!stopping(j.stop_state)?(j.stop_state==="external"?btn("open-owner","打开原会话",j.id):data.control?btn("group-stop_step","停止此步",j.id):btn("stop","停止",j.id)):""}
+          ${j.can_retry&&btn("group-retry_step","继续此步",j.id)}${j.sid?btn("visit","进入会话",j.engine+":"+j.sid):""}
             ${j.output?btn("quote","引用到输入框",j.id):""}${btn("job","执行记录",j.id)}</div>
           <details><summary>工作目录</summary><code>${j.cwd}</code></details>
         </article>`)}</div>
@@ -417,6 +419,27 @@ export class Studio{
         this.paintNotes(saved);
         await this.action("new-note","");
         await this.hooks.refresh();
+      }else if(action.startsWith("group-")||action==="open-owner"){
+        const report=this.result;
+        if(!report||!id)throw Error("请刷新执行记录");
+        const flow=report.kind==="flow"&&report.job_id===id&&report.stage==="running";
+        const part=report.jobs.find(j=>j.id===id);
+        try{
+          if(action==="open-owner"){
+            if((flow?report.stop_state:part?.stop_state)!=="external")throw Error("任务状态已变化，请刷新");
+            await openOwner(this.hooks.tool,id);
+          }else{
+            const op=action.slice(6);
+            const step=op==="retry_step"||op==="stop_step";
+            if(step?(!(flow&&op==="stop_step")&&(!part||(op==="retry_step"?!part.can_retry:!running(part)))):id!==(report.run||report.id))
+              throw Error("这一步状态已变化，请刷新");
+            const response=await controlGroup(this.hooks.tool,this.hooks.confirm,{...report,run:report.run||report.id},op,step?id:"");
+            if(response?.message)this.hooks.notice(response.message);
+          }
+        }finally{
+          if(rev===this.epoch&&this.dialog.open)await this.report(report.id);
+          await this.hooks.refresh();
+        }
       }else if(action==="combine"||action==="stop"){
         if(action==="stop")await this.hooks.tool("app_cancel_job",{job_id:id});
         else{

@@ -15,6 +15,7 @@ import sqlite3
 import uuid
 
 import hub_store as hs
+import group_control as groups
 import runtime_options as options
 
 ROLES = {
@@ -232,6 +233,11 @@ def start(conn, directory, task_id, launch, *, fresh=False, target="", expected_
             if not last or not (stopped or task["status"] == "failed"):
                 raise ValueError("仅可在失败或停止后切换助手或会话")
             task = change_route(conn,task,target)
+        group = conn.execute("SELECT id FROM studio_runs WHERE task=?", (task_id,)).fetchone()
+        if group:
+            if last and last["stop_state"] == "unconfirmed":
+                raise ValueError("上一步停止未确认，请先核对原会话")
+            groups.hold(conn,group["id"],"")
         jid = queue(conn, directory, task, index)
         if last and last["step_index"] == index and last["status"] in ("cancelled","failed"):
             # Preserve the exact evidence and verification feedback from rework.
@@ -279,6 +285,14 @@ def advance(conn, directory, job, status, output, error, *, detached=False):
     pos = job["step_index"]
     steps = json.loads(task["workflow_json"])
     if status == "done" and pos+1 < len(steps):
+        group = conn.execute("SELECT id FROM studio_runs WHERE task=?", (task["id"],)).fetchone()
+        if group and groups.gate(conn,group["id"]):
+            # The completed job remains evidence for the *next* step. No
+            # process or queued placeholder is left behind during a pause.
+            conn.execute("DELETE FROM meta WHERE key=?", ("workspace-step:"+job["id"],))
+            conn.execute("""UPDATE tasks SET status='todo',active_step=?,result_summary=?,updated_at=?
+                WHERE id=? AND job_id=?""",(pos+1, output[:1200], hs.now_iso(),task["id"],job["id"]))
+            return
         try:
             return queue(conn, directory, task, pos+1, None if detached else os.getpid())
         except ValueError as exc:

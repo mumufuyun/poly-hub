@@ -155,6 +155,8 @@ def wait_for(db,scope,sid,kind,body):
     with db:
         db.execute("BEGIN IMMEDIATE")
         job=scope["job"]
+        import execution_control
+        execution_control.check(db,job)
         if not db.execute("""UPDATE jobs SET status='waiting',pid=NULL,worker_pid=NULL,
                 resolved_session_id=?,dispatch_state='waiting',attention_kind=?,attention_message=?
                 WHERE id=? AND status='running'""",

@@ -65,7 +65,7 @@ export class RunProgress {
     const now=Date.now();
     const candidates=[...stream.querySelectorAll<HTMLButtonElement>(".run-toggle")].flatMap(button=>{
       const e=events.find(item=>item.job===button.dataset.id);
-      if(!e||e.coordination||e.status!=="running"||e.native_delivery&&e.native_delivery.phase!=="active")return [];
+      if(!e||e.coordination||e.stop_state==="stopping"||e.stop_state==="unconfirmed"||e.status!=="running"||e.native_delivery&&e.native_delivery.phase!=="active")return [];
       const job=jobs.find(j=>j.id===e.job&&j.engine===e.engine&&j.status==="running");
       const sid=job?.resolved_session_id||job?.session_id;
       if(!sid||!job||job.session_id&&e.native_delivery?.phase!=="active")return [];

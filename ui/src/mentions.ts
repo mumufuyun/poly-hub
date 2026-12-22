@@ -1,3 +1,4 @@
+import {groupLabel,groupButtons,stopping,type Group,type StopState} from "./execution";
 import type {Participant} from "./poly";
 import {listen} from "./lifetime";
 import {html,icon,engineIcon,byId,markdown} from "./markup";
@@ -6,11 +7,11 @@ import {configure,choiceChanged,modelControls,selection,type Choice,type Catalog
 
 type Tool=<T>(name:string,args?:Record<string,unknown>)=>Promise<T>;
 type Prefs={revision:number;agents:Partial<Record<Engine,Choice>>};
-type Step=Choice&{step:number;route?:"new"|"resume"|"";engine:Engine;job?:string;sid?:string;task:string;after:number[];
+type Step=Choice&{can_retry?:boolean;stop_state?:StopState;step:number;route?:"new"|"resume"|"";engine:Engine;job?:string;sid?:string;task:string;after:number[];
   access?:"read"|"context"|"edit"|"native";denied?:boolean;runtime?:boolean;reused?:boolean;retry?:number[];
   search?:{signature:string;folder:string;depth:number;pattern:string;ignore_case:boolean};
   status:Job["status"]|"skipped"|"pending";output:string;error:string};
-export type Coordination={lead?:string;summary_waiting?:boolean;steps:Step[];phase:Job["status"]|"planning"|"working"|"summary"};
+export type Coordination=Group&{lead?:string;summary_waiting?:boolean;steps:Step[];phase:Job["status"]|"planning"|"working"|"summary"};
 const aliases:Record<string,Engine>={codex:"codex",agy:"agy",antigravity:"agy",kimi:"kimi","kimi code":"kimi",
   deepseek:"deepseek","deepseek harness":"deepseek",dsh:"deepseek"};
 const names={codex:"Codex",agy:"Antigravity",kimi:"Kimi",deepseek:"DeepSeek"};
@@ -47,9 +48,10 @@ export function queuedMention(encoded:string){
   return {text,encode:(value:string)=>inlineRoutes(value,modes)};
 }
 export function requestId(){return Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")}
-function stepRow(s:Step,lead?:string,single=false,summary=""){
-  const label=summary||(s.denied?"权限受限":s.reused&&s.status==="done"?"沿用结果":
-    s.status==="pending"?"等待执行":s.status==="skipped"?"已跳过":jobStates[s.status]);
+function stepRow(s:Step,c:Coordination,single=false,summary=""){
+  const {lead,run,control}=c;
+  const label=stopping(s.stop_state)||summary||(s.denied?"权限受限":s.reused&&s.status==="done"?"沿用结果":
+    s.status==="pending"?(control?.state==="paused"?"已暂停":"等待执行"):s.status==="skipped"?"已跳过":jobStates[s.status]);
   const title=s.task?.replace(/^(负责|请)/,"").split(/[。；，\n]/)[0]||s.task;
   const active=["queued","running","waiting"].includes(s.status);
   const body=html`${!single&&html`<span class="step-number">${s.step}</span>`}${engineIcon(s.engine,15)}<b>${names[s.engine]}</b>
@@ -60,10 +62,11 @@ function stepRow(s:Step,lead?:string,single=false,summary=""){
       aria-label="进入第 ${s.step} 步 ${names[s.engine]} 会话，${s.task}，${label}">${body}${icon("right",13)}</button>`:
       html`<div class="at-row">${body}</div>`}
     ${s.job&&html`<div class="turn-actions" data-turn-title="${title}" data-turn-job="${s.job}"
-      data-turn-stop="${single&&lead?lead:s.job}" data-turn-after="${single&&lead?lead:s.job}" ${active&&"data-turn-active"}></div>`}
+      data-turn-stop="${single&&lead&&!control?lead:s.job}" data-stop-state="${s.stop_state}" data-run="${control?run:""}" data-turn-after="${single&&lead?lead:s.job}" ${active&&"data-turn-active"}></div>`}
     </div>
     ${s.error&&html`<p class="error">${s.error}</p>`}
-    ${!!s.retry?.length&&lead&&html`<button class="at-retry" data-action="at-retry" data-id="${lead+":"+s.step}">${s.runtime?"重试文件编辑":s.denied?"处理权限并重试":s.status==="skipped"?"继续此步":"重试此步"}</button>`}
+    ${s.can_retry&&run&&s.job&&html`<button type="button" class="at-retry" data-action="group-retry_step" data-id="${run}" data-job="${s.job}">${icon("play",13)}继续此步</button>`}
+    ${!s.can_retry&&!!s.retry?.length&&lead&&html`<button class="at-retry" data-action="at-retry" data-id="${lead+":"+s.step}">${s.runtime?"重试文件编辑":s.denied?"处理权限并重试":s.status==="skipped"?"继续此步":"重试此步"}</button>`}
     ${(s.task||s.output||s.job)&&html`<details class="at-extra"><summary>执行详情</summary>
       ${s.task&&html`<p>${s.task}</p>`}
       <div class="at-meta">${s.route&&html`<span>${s.route==="resume"?"续用原生会话":"新建原生会话"}</span>`}${s.after.length?"接第 "+s.after.join("、")+" 步":""}
@@ -77,17 +80,19 @@ export function coordination(c:Coordination){
   const count=(status:Step["status"])=>c.steps.filter(s=>s.status===status).length;
   const failed=count("failed"), skipped=count("skipped"), cancelled=count("cancelled");
   const blocked=c.steps.find(s=>s.denied&&s.retry?.length);
-  const label=c.phase==="waiting"?"等你处理":blocked?"第 "+blocked.step+(blocked.runtime?" 步未完成":" 步需要确认"):c.phase==="planning"?"正在分工":c.phase==="working"?"协作中":c.phase==="summary"?(c.summary_waiting?"等待汇总":"正在汇总"):
-      c.phase==="failed"?"协作中断":c.phase==="cancelled"?"已停止":failed||skipped||cancelled?"部分完成":"已汇总";
-  if(c.steps.length===1)return html`<div class="at-progress single">${stepRow(c.steps[0],c.lead,true,c.phase==="summary"?label:"")}</div>`;
-  if(!c.steps.length)return html`<span class="poly-working">${label}</span>`;
-  const open=failed>0||c.phase==="working"||c.phase==="waiting";
-  return html`<details class="at-progress" ${open&&"open"}>
+  const label=groupLabel(c.control)||(c.phase==="waiting"?"等你处理":blocked?"第 "+blocked.step+(blocked.runtime?" 步未完成":" 步需要确认"):c.phase==="planning"?"正在分工":c.phase==="working"?"协作中":c.phase==="summary"?(c.summary_waiting?"等待汇总":"正在汇总"):
+      c.phase==="failed"?"协作中断":c.phase==="cancelled"?"已停止":failed||skipped||cancelled?"部分完成":"已汇总");
+  const controlled=c.run&&c.control&&(c.control.can_pause||c.control.can_stop||c.control.can_resume||groupLabel(c.control));
+  const actions=controlled&&groupButtons(c.run!,c.control!);
+  if(c.steps.length===1&&!controlled)return html`<div class="at-progress single">${stepRow(c.steps[0],c,true,c.phase==="summary"?label:"")}</div>`;
+  if(!c.steps.length)return html`<div class="group-head"><span class="poly-working">${label}</span>${actions}</div>`;
+  const open=failed>0||c.phase==="working"||c.phase==="waiting"||!!controlled;
+  return html`<div class="group-run"><details class="at-progress" ${open&&"open"}>
     <summary><span class="at-avatars">${[...new Set(c.steps.map(s=>s.engine))].map(a=>engineIcon(a,16))}</span>
       <span>${label}</span><small>${count("done")} / ${c.steps.length}</small>
       ${failed>0&&html`<small class="failed">${failed} 失败</small>`}${skipped>0&&html`<small>${skipped} 跳过</small>`}
-      ${cancelled>0&&html`<small>${cancelled} 取消</small>`}${icon("down",14)}</summary>
-    <div>${c.steps.map(s=>stepRow(s,c.lead))}</div></details>`;
+      ${cancelled>0&&!groupLabel(c.control)&&html`<small>${cancelled} 已停止</small>`}${icon("down",14)}${actions}</summary>
+    <div>${c.steps.map(s=>stepRow(s,c))}</div></details></div>`;
 }
 
 export function retryDialog(c:Coordination,s:Step){

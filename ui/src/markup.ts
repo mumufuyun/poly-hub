@@ -48,6 +48,7 @@ const paths = {
   handoff: "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5M9 12h6m-6 4h4",
   swap: "M3 7h17l-4-4M21 17H4l4 4",
   play: "M6 4v16l13-8z",
+  pause:"M8 5v14M16 5v14",
   stop: "M6 6h12v12H6z",
   log: "M4 5h16v14H4zM8 9l3 3-3 3m5 0h3",
   filter: "M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm6 10a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",

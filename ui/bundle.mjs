@@ -12,7 +12,7 @@ const license=join(dirname(require.resolve("marked/package.json")),"LICENSE");
 export async function bundleUI({adapter,define,target="es2022"}={}) {
   // All three documents declare UTF-8. Sending translated strings as-is
   // avoids thousands of escape sequences in each local MCP response.
-  const sheets=["styles","reading","composer"].map(name=>readFile(join(ui,"src",name+".css"),"utf8"));
+  const sheets=["styles","reading","composer","first-run"].map(name=>readFile(join(ui,"src",name+".css"),"utf8"));
   const [result,style,notice]=await Promise.all([
     build({entryPoints:[join(ui,"src/main.ts")],bundle:true,format:adapter?"iife":"esm",
       alias:adapter?{"@modelcontextprotocol/ext-apps":adapter}:undefined,

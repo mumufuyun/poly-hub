@@ -232,3 +232,55 @@
 #transcript .quote-found {scroll-margin-top:42px;animation:find-reply 1.6s ease-out}
 @keyframes find-reply {from{background:var(--hover)} to{background:transparent}}
 @media(prefers-reduced-motion:reduce){#transcript .quote-found {animation:none}}
+
+/* Permission belongs to this send only. Leave the model and send controls usable at narrow widths. */
+.access-mode {
+  flex:none;position:relative;display:inline-flex;align-items:center;gap:4px;
+  color:var(--muted);font-size:12px;padding:6px;border-radius:8px;white-space:nowrap;
+}
+.access-mode:hover,.access-mode:focus-within {color:var(--ink);background:var(--hover)}
+.access-mode:not([data-mode=""]) {color:var(--ink);background:var(--soft)}
+.access-mode[data-mode="full"],.access-mode[data-turbo] {color:var(--red)}
+.access-mode select {position:absolute;inset:0;width:100%;height:100%;padding:0;opacity:0;cursor:pointer}
+@container composer (max-width:580px) {
+  .access-mode {padding:4px}
+  .access-mode[data-mode=""]:not([data-turbo]) span {display:none}
+  .access-mode:not([data-mode=""]) svg,.access-mode[data-turbo] svg {display:none}
+}
+@container composer (max-width:400px) {
+  .access-mode {padding-inline:3px;font-size:11px}
+  .access-mode:not([data-mode=""]) {padding-inline:4px}
+  #continue-form .reply-bar,.entry-bar {flex-wrap:wrap}
+}
+#live-questions {flex:none;min-width:0;max-height:40vh;overflow:auto;padding:4px var(--gutter) 8px;overscroll-behavior:contain}
+#live-questions>section {max-width:760px;margin:auto}
+#live-questions>section+section {margin-top:8px}
+.live-card {min-width:0;overflow-wrap:anywhere;color:var(--ink);font-size:13px}
+#live-questions .live-card {padding:12px 15px;border:1px solid var(--rule);background:var(--surface);border-radius:16px}
+.live-card header,.live-card footer,.live-card .user-options {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.live-card header {color:var(--muted);font-size:12px;flex-wrap:nowrap}
+.live-card header strong {color:var(--ink)}
+.live-card header span {margin-left:auto;max-width:48%}
+.live-card h2 {font-size:15px;font-weight:570;line-height:1.5;white-space:pre-wrap;margin:10px 0}
+.live-card small {display:block;color:var(--muted)}
+.live-card pre {max-height:20vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext;
+  line-height:1.55;padding:9px;background:var(--soft);border-radius:8px;font:inherit}
+.live-card textarea {width:100%;box-sizing:border-box;margin-top:9px;resize:vertical;border:1px solid var(--rule);border-radius:10px;padding:8px 10px;color:var(--ink);background:var(--soft)}
+.live-card footer {justify-content:flex-end;margin-top:8px}
+.live-card button {padding:7px 12px;border-radius:9px;white-space:normal;max-width:100%;overflow-wrap:anywhere}
+.live-card [data-choice],#native-decision .live-card [data-choice] {border:1px solid var(--rule);background:var(--soft);margin:0;text-align:left}
+.live-card [data-choice][aria-pressed=true],#native-decision .live-card [aria-pressed=true] {border-color:var(--ink);color:var(--surface);background:var(--ink)}
+.live-card [role=alert] {color:var(--red)}
+.live-card .native-rules summary {font-size:12px;gap:4px;width:fit-content;color:var(--sub);margin-top:7px;cursor:pointer}
+.live-card .native-rules summary::after,.live-card .native-rules summary::-webkit-details-marker {display:none}
+.live-card .native-rules[open] summary svg {transform:rotate(180deg)}
+.live-card .native-rules button {display:flex;gap:8px;align-items:baseline;width:100%;text-align:left;justify-content:flex-start}
+.live-card .native-rules strong {white-space:nowrap;font-weight:550}
+.live-card .native-rules bdi,.live-card .rule-review bdi {white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.live-card .rule-review {margin-top:10px;background:var(--soft);padding:9px;border-radius:8px;line-height:1.55}
+.live-card .rule-review strong {display:block;font-weight:550}
+.live-card .check-mark {display:inline-grid;place-content:center;margin-right:6px;border:1px solid currentColor;border-radius:3px;width:12px;height:12px;font-size:11px;line-height:1;vertical-align:middle}
+.run-toggle[data-waiting] .status {background:var(--amber);box-shadow:none;animation:none}
+.run-toggle[data-waiting] .run-caption {display:none}
+.run-toggle[data-waiting]::after {content:attr(data-waiting);color:var(--amber);flex:1;text-align:left}
+.run-toggle[data-waiting]>svg:last-child {order:1}

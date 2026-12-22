@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
+import execution_control as control
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CONFIRM_SECONDS = 300
@@ -90,6 +91,10 @@ def change(db, jid, expected, state):
         db.execute("BEGIN IMMEDIATE")
         if read(db, jid) != expected:
             return False
+        if state.get("phase") in ("confirm","approved","submitting") and control.requested(db,jid):
+            raise control.Interrupted("已撤回，尚未投递到原会话")
+        if state.get("phase")=="active" and expected.get("phase")=="withdraw":
+            db.execute("UPDATE jobs SET stop_state='external' WHERE id=?",(jid,))
         db.execute("UPDATE jobs SET pid=NULL,native_json=? WHERE id=?",
                    (json.dumps(state, ensure_ascii=False), jid))
         return True
@@ -113,7 +118,10 @@ def snapshot(rpc, sid):
     if rpc("thread/queue/list",threadId=sid,limit=1)["data"]:
         raise NativeError(BUSY)
     recent = rpc("thread/turns/list",threadId=sid,limit=1,sortDirection="desc",itemsView="summary")["data"]
-    if not recent or recent[0]["status"] not in ("completed","failed"):
+    # An observer reconstructs a live, interrupted-looking turn until the
+    # owner commits a completion timestamp. Only a committed stop is reusable.
+    stopped=bool(recent and recent[0]["status"]=="interrupted" and recent[0].get("completedAt") is not None)
+    if not recent or (not stopped and recent[0]["status"] not in ("completed","failed")):
         raise NativeError("请先在 Codex 核对上一轮状态。本次未发送。")
     return dict(model=thread.get("model") or "", effort=thread.get("reasoningEffort") or "",
                 cwd=str(Path(thread["cwd"]).resolve()), previous=recent[0]["id"],
@@ -162,6 +170,44 @@ def final_answer(turn):
     raise NativeError("原会话已执行，未找到本轮最终回复。请在 Codex 查看。")
 
 
+def owner_status(rpc,db,jid,sid,current):
+    """Only the process owning the thread can answer its server requests."""
+    if current.get("phase")!="active":return
+    try:
+        thread=rpc("thread/read",threadId=sid)["thread"]
+        if thread.get("id")!=sid:return
+        status=thread.get("status") or {}
+        flags=(status.get("activeFlags") or []) if status.get("type")=="active" else []
+    except (RpcError,KeyError,TypeError,AttributeError):
+        return
+    reason=("等待你在 Codex 中批准" if "waitingOnApproval" in flags else
+            "等待你在 Codex 中回答" if "waitingOnUserInput" in flags else "")
+    if current.get("waiting","")==reason:return
+    state=dict(current)
+    state.pop("ticket",None)
+    state.pop("waiting",None)
+    if reason:state.update(waiting=reason,ticket=uuid.uuid4().hex)
+    change(db,jid,current,state)
+
+
+def open_owner(db,req):
+    row=db.execute("""SELECT coalesce(nullif(resolved_session_id,''),session_id),native_json FROM jobs
+        WHERE id=? AND status='running' AND engine='codex'""",(req.get("job"),)).fetchone()
+    state=json.loads(row[1] or "{}") if row else {}
+    stop_link=req.get("for_stop") is True and bool(state.get("turn"))
+    valid_ticket=state.get("waiting") and state.get("ticket") and state["ticket"]==req.get("token")
+    if (not row or not UUID.fullmatch(row[0]) or state.get("phase")!="active" or
+            not (stop_link or valid_ticket)):
+        raise ValueError("原会话已变化，请刷新")
+    return open_thread(row[0])
+
+
+def open_thread(sid):
+    if not UUID.fullmatch(sid):raise ValueError("Codex 会话标识无效")
+    subprocess.run(["/usr/bin/open","codex://threads/"+sid],check=True,timeout=5)
+    return {"ok":True}
+
+
 def track(rpc, db, jid, sid, cid, qid, previous):
     start = time.monotonic()
     turn_id = ""
@@ -190,6 +236,7 @@ def track(rpc, db, jid, sid, cid, qid, previous):
         if turn_id:
             heads = rpc("thread/turns/list",threadId=sid,limit=1,sortDirection="desc",itemsView="notLoaded")["data"]
             if heads and heads[0]["id"] == turn_id and heads[0].get("completedAt") is None:
+                owner_status(rpc,db,jid,sid,current)
                 time.sleep(2)
                 continue
         turn = find_turn(rpc,sid,previous,cid,turn_id)
@@ -205,6 +252,8 @@ def track(rpc, db, jid, sid, cid, qid, previous):
             # A second process reconstructs an unfinished live turn as
             # "interrupted" with no completedAt until the owner commits it.
             if turn["status"] != "inProgress" and turn.get("completedAt") is not None:
+                if turn["status"]=="interrupted":
+                    raise control.Interrupted("Codex 原会话已停止")
                 return final_answer(turn)
         elif missing is None:
             missing = time.monotonic()

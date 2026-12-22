@@ -4,8 +4,9 @@ import {queuedMention,requestId} from "./mentions";
 
 type Tool=<T>(name:string,args?:Record<string,unknown>)=>Promise<T>;
 type QueueItem={method?:string;id:string;engine:Engine;prompt:string;root:string;target:string;after?:string;error?:string;reply_to?:number[];
-  status:"queued"|"paused"|"failed"|"sending";revision:number};
-type Active={stage?:string;job_id:string;engine:Engine;role:string;target:string;root:string;prompt:string;step?:number;lead?:string;status:string};
+  now?:{job_id:string;turn_id:string};
+  status:"queued"|"paused"|"failed"|"sending"|"steering"|"unknown";revision:number};
+type Active={stop_state?:Job["stop_state"];stage?:string;job_id:string;engine:Engine;role:string;target:string;root:string;prompt:string;step?:number;lead?:string;status:string};
 type Live={job_id:string;turn_id:string;engine:Engine};
 type Snapshot={items:QueueItem[];running:Active[];live:Live[];history:{job_id:string;prompt:string;status:string;token:string}[]};
 type Scope={root?:string;target?:string;job_id?:string};
@@ -14,7 +15,7 @@ type Controls={job?:string;target?:string;intent?:Intent;independent:boolean;bus
 const empty:Snapshot={items:[],running:[],live:[],history:[]};
 const short=(text:string)=>text.replace(/\s+/g," ").trim().slice(0,45);
 const isUserTask=(job:Active)=>job.role!=="planner"&&job.role!=="internal_summary";
-const queueLabels={queued:"排队中",paused:"已暂停",failed:"未发送",sending:"提交中"};
+const queueLabels={queued:"排队中",paused:"已暂停",failed:"未发送",sending:"提交中",steering:"发送中",unknown:"接收未确认"};
 
 // The panel does not own a queue or infer delivery from a growing transcript.
 // All pending messages, receipts and eligible live turns come from the host.
@@ -29,6 +30,7 @@ export class TurnControls {
   private options=byId<HTMLDetailsElement>("turn-options");
   private form=byId("continue-form");
   private editing=byId<HTMLDialogElement>("queue-edit");
+  private moving=new Set<string>();
   private open=false;
   private get live(){return this.value.live}
   get active(){return this.value.items.length>0 || this.value.running.length>0}
@@ -110,6 +112,26 @@ export class TurnControls {
   private available(intent:Intent){
     return this.live.some(l=>l.job_id===intent.id&&l.turn_id===intent.turn);
   }
+  private async sendNow(item:QueueItem){
+    if(item.status!=="queued"||!item.now||this.issue)throw Error("当前轮次暂不支持立即发送");
+    const {id,revision,now}=item;
+    const scope=this.scope;
+    this.moving.add(id);
+    this.renderQueue();
+    try{
+      // One server operation consumes the saved revision. Never copy text into
+      // the composer or combine two independent cancel and send operations.
+      const result=await this.call<{status:string;error?:string}>("send_now",{
+        id,revision,job_id:now.job_id,turn_id:now.turn_id
+      });
+      if(this.scope!==scope)return;
+      if(result.status==="accepted")this.notify("本轮已接收");
+      else this.notify(result.error||(result.status==="rejected"?"本轮未接收，请查看待发消息":"接收未确认，请先核对原会话"));
+    }finally{
+      this.moving.delete(id);
+      // The caller reloads the queue, including the receipt, even on error.
+    }
+  }
   async change(action:string,id:string){
     if(action==="expand"){
       this.open=!this.open;
@@ -117,7 +139,9 @@ export class TurnControls {
       return;
     }
     const item=this.value.items.find(row=>row.id===id);
-    if(!item||item.status==="sending")throw Error("发送状态已变化，请刷新");
+    if(!item||item.status==="sending"||item.status==="steering"||this.moving.has(id))throw Error("发送状态已变化，请刷新");
+    if(action==="now")return this.sendNow(item);
+    if(item.status==="unknown"&&action!=="cancel")throw Error("接收未确认，请先核对原会话");
     let prompt:string|undefined;
     if(action==="edit"){
       if(this.editing.open)return;
@@ -133,7 +157,8 @@ export class TurnControls {
       if(prompt===item.prompt)return;
     }
     await this.call(action,{id,revision:item.revision,prompt});
-    this.notify(action==="cancel"?"已撤回":action==="resume"?"已恢复排队":"已更新待发消息");
+    this.notify(item.status==="unknown"?"已移除待发记录，原任务不受影响":
+      action==="cancel"?"已撤回":action==="resume"?"已恢复排队":"已更新待发消息");
   }
   private renderQueue(){
     const items=this.value.items;
@@ -141,20 +166,26 @@ export class TurnControls {
     if(this.list.hidden){paint("turn-queue",html``);return}
     const total=items.length;
     const expanded=this.open||total<2;
-    const blocked=items.filter(i=>i.status==="paused"||i.status==="failed").length;
+    const blocked=items.filter(i=>i.status==="paused"||i.status==="failed"||i.status==="unknown").length;
     paint("turn-queue",html`${this.issue&&html`<span role="status">${this.issue}</span>`}
       ${total>1&&html`<button class="turn-count" data-action="queue-expand" aria-expanded="${String(expanded)}">${icon("clock",14)}待发 ${total}${blocked?` · ${blocked} 条待处理`:""}${icon(expanded?"up":"down",13)}</button>`}
       ${expanded&&items.map(item=>{
         const prompt=item.method==="app_mention_send"?queuedMention(item.prompt).text:item.prompt;
         const waiting=item.status==="queued"&&item.after;
-        const status=waiting?"完成后发送":queueLabels[item.status];
+        const busy=this.moving.has(item.id)||item.status==="steering"||item.status==="sending";
+        const status=this.moving.has(item.id)?queueLabels.steering:waiting?"完成后发送":queueLabels[item.status];
+        const direct=item.status==="queued"&&!waiting&&item.method!=="app_mention_send"&&!item.reply_to?.length;
+        const target=this.issue?undefined:item.now;
+        const hint=target?"立即发送 · "+this.label(target.job_id):"本轮暂不支持立即发送，仍将排队";
         return html`<div class="turn-item" data-queue-id="${item.id}">
           ${engineIcon(item.engine,15)}<span class="turn-state">${status}</span>
           ${!!item.reply_to?.length&&html`<button type="button" data-action="quote-source" data-id="${item.reply_to[0]}" title="查看引用的回复">${icon("reply",14)}${item.reply_to.length}</button>`}
           <span class="clip" title="${prompt}">${prompt}</span>
-          ${item.status!=="sending"&&html`${(item.status==="paused"||item.status==="failed")&&html`<button data-action="queue-resume" data-id="${item.id}">继续</button>`}
-          <button data-action="queue-edit" data-id="${item.id}" aria-label="编辑待发消息" title="编辑">${icon("edit",14)}</button>
-          <button data-action="queue-cancel" data-id="${item.id}" aria-label="撤回待发消息" title="撤回">${icon("close",15)}</button>`}
+          ${!busy&&html`${(item.status==="paused"||item.status==="failed")&&html`<button data-action="queue-resume" data-id="${item.id}">继续</button>`}
+          ${direct&&html`<button type="button" data-action="queue-now" data-id="${item.id}" aria-label="立即发送"
+              title="${hint}" aria-description="${hint}" ${!target&&"disabled"}>${icon("up",16)}</button>`}
+          ${item.status!=="unknown"&&html`<button data-action="queue-edit" data-id="${item.id}" aria-label="编辑待发消息" title="编辑">${icon("edit",14)}</button>`}
+          <button data-action="queue-cancel" data-id="${item.id}" aria-label="${item.status==="unknown"?"移除待发记录":"撤回待发消息"}" title="${item.status==="unknown"?"移除待发记录，不会中断原任务":"撤回"}">${icon("close",15)}</button>`}
         </div>${item.error&&html`<p class="error">${item.error}</p>`}`;
       })}`);
   }
@@ -166,19 +197,28 @@ export class TurnControls {
       const active=slot.hasAttribute("data-turn-active");
       const stop=slot.dataset.turnStop;
       const confirm=slot.dataset.turnConfirm;
+      const state=slot.dataset.stopState||this.value.running.find(r=>r.job_id===id)?.stop_state;
       const external=slot.dataset.nativeStop==="true";
-      const label=external?"需在 Codex 原会话中停止":slot.dataset.stopLabel||"停止本次任务";
+      const resume=slot.dataset.resume;
+      const run=slot.dataset.run||slot.dataset.stopGroup;
+      const action=run?(slot.dataset.stopGroup?"group-stop_all":"group-stop_step"):(external?"native-stop":"stop");
+      const title=run?(slot.dataset.stopGroup?"停止全部":"停止此步"):"";
+      const label=title||(external?"需在 Codex 原会话中停止":slot.dataset.stopLabel||"停止本次任务");
       const iconOnly=external||!slot.dataset.stopLabel||slot.dataset.stopLabel==="停止";
       const history=this.value.history.filter(row=>host?this.native:row.job_id===id);
-      const fragment=html`${active&&html`
+      const stopping=state==="stopping"||state==="unconfirmed";
+      const owner=state==="external";
+      const fragment=html`${resume&&html`<button type="button" data-action="draft-continue" data-id="${resume}" title="在原会话编辑后继续">${icon("play",12)}继续</button>`}
+        ${active&&!stopping&&!owner&&html`
         ${confirm&&html`<button type="button" data-action="native-confirm" data-id="${confirm}">在原会话继续</button>`}
-        ${stop&&html`<button type="button" class="${iconOnly?"run-stop":""}" data-action="${external?"native-stop":"stop"}" data-id="${stop}" title="${label}" aria-label="${label}">${icon("stop",14)}${!iconOnly&&label}</button>`}`}
+        ${stop&&html`<button type="button" class="${iconOnly?"run-stop":""}" data-action="${action}" data-id="${run||stop}" data-job="${slot.dataset.run?stop:""}" title="${label}" aria-label="${label}">${icon("stop",14)}${!iconOnly&&label}</button>`}`}
+        ${active&&owner&&html`<button type="button" data-action="${slot.dataset.ownerSid?"open-codex":"open-owner"}" data-id="${slot.dataset.ownerSid||id}" title="在 Codex 原会话停止">打开原会话 ${icon("external",13)}</button>`}
         ${history.length>0&&html`<div class="turn-receipts">${history.map(row=>html`<span class="clip" title="${row.prompt}">${row.status==="accepted"?"已接收补充":row.status==="rejected"?"未接收补充":"补充待核实"} · ${row.prompt}</span>`)}</div>`}`;
       if(this.previous.get(slot)!==fragment.value){
         slot.innerHTML=fragment.value;
         this.previous.set(slot,fragment.value);
       }
-      slot.hidden=!(active&&(stop||confirm))&&!history.length;
+      slot.hidden=!resume&&!(active&&(owner||!stopping&&(stop||confirm)))&&!history.length;
     }
     if(!this.options.hidden){
       const tasks=this.value.running.filter(isUserTask);

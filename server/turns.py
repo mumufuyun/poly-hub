@@ -9,10 +9,10 @@ import contextlib,fcntl,hashlib,json,os,subprocess,sys,time,uuid
 from pathlib import Path
 
 import hub_store as hs
-import poly,mentions
+import poly,mentions,live_input,steer
 
 ACTIVE=("queued","running","waiting")
-OPEN=("queued","sending","paused","failed")
+OPEN=("queued","sending","paused","failed","steering","unknown")
 METHODS=("app_dispatch","app_poly_send","app_mention_send")
 
 
@@ -27,6 +27,31 @@ def init(db):
         created TEXT NOT NULL, modified REAL NOT NULL, error TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS follow_live ON followups(status,target);
       CREATE INDEX IF NOT EXISTS follow_room ON followups(root,status);
+
+      -- Pin the original owner independently of the mutable FIFO blocker.
+      -- A new job may still be starting when the user queues a correction.
+      CREATE TABLE IF NOT EXISTS followup_now (
+        item TEXT PRIMARY KEY, job_id TEXT NOT NULL, sid TEXT NOT NULL DEFAULT '',
+        turn_id TEXT NOT NULL DEFAULT '', token TEXT UNIQUE, requested INTEGER);
+      CREATE INDEX IF NOT EXISTS followup_now_job ON followup_now(job_id,turn_id);
+      CREATE TRIGGER IF NOT EXISTS followup_first_turn AFTER INSERT ON steer_live BEGIN
+        UPDATE followup_now SET sid=NEW.sid,turn_id=NEW.turn_id
+          WHERE job_id=NEW.job_id AND turn_id='';
+      END;
+
+      -- The worker owns the receipt. Commit its terminal state and the queue
+      -- transition together even if the requesting client has disconnected.
+      CREATE TRIGGER IF NOT EXISTS followup_now_ack AFTER UPDATE OF status ON steer_receipts
+      WHEN NEW.status IN ('accepted','rejected','unknown') BEGIN
+        UPDATE followups SET
+          status=CASE NEW.status WHEN 'accepted' THEN 'sent' WHEN 'rejected' THEN 'paused' ELSE 'unknown' END,
+          error=CASE WHEN NEW.status='accepted' THEN '' WHEN NEW.status='unknown' THEN '接收未确认，请先核对原会话'
+                     ELSE coalesce(nullif(NEW.error,''),'本轮未接收，已暂停排队') END,
+          payload=CASE WHEN NEW.status='accepted' THEN '{}' ELSE payload END,
+          revision=revision+1,modified=strftime('%s','now')
+          WHERE status IN ('steering','unknown')
+            AND id=(SELECT item FROM followup_now WHERE token=NEW.token);
+      END;
     """)
 
 
@@ -40,7 +65,8 @@ def bind(db,idem,job):
 def stopped(db,job):
     db.execute("""UPDATE followups SET status='paused',error='上一步已停止，请核对后继续',
             revision=revision+1,modified=? WHERE status='queued'
-            AND (blocker=? OR after_job=? OR target_job=?)""",(time.time(),job,job,job))
+            AND (blocker=? OR after_job=? OR target_job=? OR
+                 id IN (SELECT item FROM followup_now WHERE job_id=?))""",(time.time(),job,job,job,job))
 
 
 def row(db,key):
@@ -75,13 +101,16 @@ def packet(p):
 def check_args(method,args):
     if method not in METHODS or not isinstance(args,dict):
         raise ValueError("未知的会话操作")
-    common={"engine","project_id","prompt","model","reasoning_effort"}
+    common={"permission_mode","engine","project_id","prompt","model","reasoning_effort"}
     shared={"root","target","version","include","kind","continuation_mode","reply_to","anchor_seq"}
     extra={"app_dispatch":{"session_id","cwd","extra_dirs","return_job_id","task_id"},
            "app_poly_send":shared,
            "app_mention_send":shared|{"invited","token"}}
     if args.keys()-(common|extra[method]):raise ValueError("发送参数已变更，请重新选择目标")
     eng=text(args.get("engine"),30)
+    live_input.validate_mode(eng,args.get("permission_mode",""))
+    if args.get("permission_mode") and method=="app_mention_send":
+        raise ValueError("协作步骤请使用各助手原生权限")
     if eng not in ("agy","codex","deepseek","kimi"):raise ValueError("未知助手")
     text(args.get("project_id"),500)
     for k in ("model","reasoning_effort","cwd","return_job_id","session_id","target"):
@@ -199,7 +228,7 @@ def claim(db,r):
         if db.execute(f"""SELECT 1 FROM followups WHERE rowid<? AND
                 NOT EXISTS (SELECT 1 FROM jobs dep WHERE dep.id=followups.after_job AND dep.status IN ('queued','running','waiting')) AND
                 (target IN ({fields}) OR (target_job!='' AND target_job=?))
-                AND method!='app_mention_send' AND status IN ('queued','sending','paused','failed')""",
+                AND method!='app_mention_send' AND status IN ('queued','sending','paused','failed','steering','unknown')""",
                 (r["pos"],*lanes,r["target_job"])).fetchone():return False
         busy=poly.session_busy(db,*poly.split(target))
         if busy:
@@ -226,7 +255,7 @@ def deliver(api,db,directory,item):
             result=api.spawn_job(db,directory,engine=r["engine"],session_id=sid,
                 prompt=p["prompt"],cwd=p.get("cwd",""),extra_dirs=p.get("extra_dirs"),
                 model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
-                return_job_id=p.get("return_job_id",""),project_id=p["project_id"],idempotency_key=idem)
+                permission_mode=p.get("permission_mode",""),return_job_id=p.get("return_job_id",""),project_id=p["project_id"],idempotency_key=idem)
         else:
             room=poly.room(db,r["root"])
             if not room or room["project"]!=p["project_id"]:raise ValueError("所属项目已变化")
@@ -307,10 +336,112 @@ def submit(api,db,directory,req):
              engine,after_job,status,created,modified) VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
              (item,token,digest,method,packet(args),root,target,target_job,args["engine"],after,hs.now_iso(),time.time()))
         immediate=claim(db,row(db,item))
+        if not immediate:pin_now(db,row(db,item))
     if immediate:result=deliver(api,db,directory,item)
     else:result=dict(ok=True,queued=view(row(db,item)))
     if result.get("queued"):wake(db,directory)
     return result
+
+
+def pin_now(db,r):
+    """Only the original physical writer can receive this item mid-turn.
+    The second queued item need not have a FIFO blocker of its own."""
+    if r["status"]!="queued" or r["after_job"] or r["method"]=="app_mention_send":return
+    job=r["target_job"] or r["blocker"]
+    if not job and r["target"]:
+        busy=poly.session_busy(db,*poly.split(r["target"]))
+        if busy:job=busy["id"]
+    if not job:return
+    db.execute("""INSERT INTO followup_now(item,job_id,sid,turn_id)
+        SELECT ?,j.id,coalesce(l.sid,''),coalesce(l.turn_id,'') FROM jobs j
+        LEFT JOIN steer_live l ON j.id=l.job_id
+        WHERE j.id=? AND j.engine=? AND j.status IN ('running','queued')""",
+        (r["id"],job,r["engine"]))
+
+
+def now_eligible(db,r,pin):
+    """Check the exact queue-to-worker association again under the send lock."""
+    if not pin["turn_id"] or not pin["sid"] or r["status"]!="queued" or r["after_job"]:return False
+    args=json.loads(r["payload"])
+    if (r["method"] not in ("app_poly_send","app_dispatch") or args.get("reply_to") or
+            args.get("kind")=="call" or args.get("return_job_id") or
+            args.get("continuation_mode","auto") not in ("auto","reuse") or
+            len(args["prompt"])>24000 or
+            (args.get("kind")=="say" and mentions.names(args["prompt"]))):return False
+    if any(j and j!=pin["job_id"] for j in (r["target_job"],r["blocker"])):return False
+    j=db.execute("SELECT j.* "+steer.LIVE+"""
+        AND l.job_id=? AND l.turn_id=? AND l.sid=?
+        AND NOT EXISTS (SELECT 1 FROM steer_receipts x WHERE x.job_id=l.job_id AND x.turn_id=l.turn_id
+                        AND (x.status IN ('sending','unknown') OR (x.status='pending' AND x.expires>?)))""",
+        (time.time()-steer.LEASE,pin["job_id"],pin["turn_id"],pin["sid"],time.time())).fetchone()
+    if (not j or j["engine"]!=r["engine"] or j["project_id"]!=args["project_id"] or
+        j["permission_mode"]!=args.get("permission_mode","") or
+        any(args.get(k) and args[k]!=j[k] for k in ("model","reasoning_effort","cwd")) or
+        (args.get("extra_dirs") and args["extra_dirs"]!=json.loads(j["extra_dirs_json"]))):return False
+    try:
+        effective=j["engine"]+":"+pin["sid"]
+        target=origin(db,r,args)
+        if not target or effective not in targets(db,target):return False
+        check_room(db,r["root"],target)
+        if target!=effective:check_room(db,r["root"],effective)
+        if r["root"]:
+            room=poly.room(db,r["root"])
+            if room["project"]!=args["project_id"] or fetch_job(db,j["id"])["room"]!=r["root"]:return False
+    except ValueError:return False
+    return True
+
+
+def recover_now(db):
+    """A crashed requester can leave a pending or already claimed receipt.
+    Expired pending input can never be claimed. Claimed input may get a late ack."""
+    expired="""SELECT x.token FROM followups f JOIN followup_now n ON n.item=f.id
+               JOIN steer_receipts x ON n.token=x.token
+               WHERE f.status='steering' AND x.expires<=?"""
+    if not db.execute(expired+" LIMIT 1",(time.time(),)).fetchone():return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        now=time.time()
+        db.execute("UPDATE steer_receipts SET status='rejected',error=? WHERE status='pending' AND token IN ("+
+                   expired+")",(steer.STALE,now))
+        db.execute("""UPDATE followups SET status='unknown',error=?,revision=revision+1,modified=?
+                    WHERE status='steering' AND id IN (SELECT item FROM followup_now WHERE token IN ("""+
+                   expired+"))",(steer.UNKNOWN,now,now))
+
+
+def send_now(db,req):
+    item=text(req.get("id"),100)
+    jid=text(req.get("job_id"),100)
+    turn=text(req.get("turn_id"),256)
+    revision=req.get("revision")
+    if type(revision)!=int or revision<1:raise ValueError("待发消息版本无效")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        r=row(db,item)
+        pin=db.execute("SELECT * FROM followup_now WHERE item=?",(item,)).fetchone()
+        if not r or not pin or (pin["job_id"],pin["turn_id"])!=(jid,turn):
+            raise ValueError("追加目标已变化，请刷新待发消息")
+        if pin["token"] and pin["requested"]==revision:
+            token=pin["token"]  # Replay the receipt, never the instruction.
+        else:
+            if r["revision"]!=revision or r["status"]!="queued":
+                raise ValueError("待发消息已变化，请刷新")
+            error=None
+            if not now_eligible(db,r,pin):
+                error=steer.STALE
+            else:
+                token=uuid.uuid4().hex
+                rejected=steer.enqueue(db,jid,turn,json.loads(r["payload"])["prompt"],token)
+                if rejected:error=rejected["error"]
+            if error:
+                change(db,r,"paused",error)
+                return dict(ok=True,status="rejected",error=error)
+            db.execute("UPDATE followup_now SET token=?,requested=? WHERE item=?",(token,revision,item))
+            change(db,r,"steering")
+    # Never hold the transaction while awaiting the actual native acknowledgement.
+    result=steer.wait(db,token)
+    if result["status"]=="unknown":recover_now(db)
+    return dict(result,ok=True)
+
 
 def update(db,req):
     item=text(req.get("id"),100)
@@ -318,7 +449,8 @@ def update(db,req):
     with db:
         db.execute("BEGIN IMMEDIATE")
         r=row(db,item)
-        if (not r or r["status"] not in ("queued","paused","failed") or
+        if (not r or (r["status"] not in ("queued","paused","failed") and
+                      not (r["status"]=="unknown" and op=="cancel")) or
                 type(req.get("revision"))!=int or req["revision"]!=r["revision"]):
             raise ValueError("这条指令已变化或正在投递，请刷新")
         if op=="cancel":
@@ -344,7 +476,6 @@ def update(db,req):
 
 
 def listing(db,req):
-    import steer
     root=text(req.get("root") or "",500,True)
     target=text(req.get("target") or "",650,True)
     job_id=text(req.get("job_id") or "",100,True)
@@ -355,16 +486,22 @@ def listing(db,req):
     if target:hs.assert_visible(db,target)
     # Prefer native identity for a child, even when it also has a navigation parent.
     scope=targets(db,target) if target else ()
+    recover_now(db)
     items=[]
-    for r in db.execute("SELECT * FROM followups WHERE status IN ('queued','paused','sending','failed') ORDER BY rowid"):
+    for r in db.execute("SELECT * FROM followups WHERE status IN ('queued','paused','sending','failed','steering','unknown') ORDER BY rowid"):
         if (target and r["target"] in scope or not target and root and r["root"]==root or
                 job_id and r['target_job']==job_id):
-            items.append(view(r))
+            item=view(r)
+            if r["status"]=="queued":
+                binding=db.execute("SELECT * FROM followup_now WHERE item=?",(r["id"],)).fetchone()
+                if binding and now_eligible(db,r,binding):
+                    item["now"]=dict(job_id=binding["job_id"],turn_id=binding["turn_id"])
+            items.append(item)
     running=[]
     ids=[]
     # Include recent completed ids for steer receipts, not their outputs or
     # original model instructions. Private planners are never valid targets.
-    jobs=db.execute("""SELECT j.id,j.engine,j.session_id,j.resolved_session_id,j.status,
+    jobs=db.execute("""SELECT j.id,j.engine,j.session_id,j.resolved_session_id,j.status,j.stop_state,j.native_json,
           coalesce(e.root,s.root,f.root,'') AS room,p.role,p.position,j.step_index,
           CASE WHEN j.status IN ('running','queued','waiting') THEN substr(coalesce(e.prompt,j.prompt),1,200) ELSE '' END AS title,
           lead.job lead_id,CASE WHEN p.role='delegate' AND p.position>0 AND json_valid(s.context)
@@ -389,7 +526,8 @@ def listing(db,req):
         if role=="lead":
             phase="coordinating" if poly.coordinating(db,j["id"]) else "summary"
             if phase=="coordinating" and target:continue
-        running.append(dict(job_id=j["id"],engine=j["engine"],root=j["room"],
+        state="external" if json.loads(j["native_json"] or "{}").get("phase")=="active" else j["stop_state"]
+        running.append(dict(stop_state=state,job_id=j["id"],engine=j["engine"],root=j["room"],
             target=native[0] if native else "",status=j["status"],role=role,
             stage=phase,lead=j["lead_id"] or "",step=j["position"] or 0,
             prompt=j["step_title"] or (j["title"] if role in ("turn","lead") else "协作步骤")))
@@ -398,9 +536,9 @@ def listing(db,req):
 
 
 def handle(api,db,directory,req):
-    import steer
     action=req.get("op")
     if action=="submit":return submit(api,db,directory,req)
+    if action=="send_now":return send_now(db,req)
     if action=="steer":
         return steer.send(db,text(req.get("job_id"),100),text(req.get("turn_id"),500),
                           text(req.get("prompt"),24000),text(req.get("token"),128))
@@ -417,6 +555,7 @@ def handle(api,db,directory,req):
 def drain(api,db,directory):
     # Never hold a transaction across a tool invocation. Skip rows blocked
     # on another turn so independent lanes can each make progress.
+    recover_now(db)
     progress=False
     for item, in db.execute("SELECT id FROM followups WHERE status='queued' ORDER BY rowid").fetchall():
         with db:
@@ -435,7 +574,7 @@ def drain(api,db,directory):
 
 
 def ready(db):
-    return db.execute("""SELECT 1 FROM followups WHERE status='queued' OR
+    return db.execute("""SELECT 1 FROM followups WHERE status IN ('queued','steering') OR
             (status='sending' AND modified<?) LIMIT 1""",(time.time()-120,)).fetchone()
 
 

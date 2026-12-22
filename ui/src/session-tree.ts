@@ -23,6 +23,7 @@ function nativeMembers(s:Session) {
 
 function nativeRows(s:Session,members:ReturnType<typeof nativeMembers>,selected?:string) {
   const waiting=new Set(s.poly?.requests?.map(r=>r.engine+":"+r.sid));
+  for(const key of s.pendingJobs||[])waiting.add(key);
   const running=new Set(s.busy_natives);
   // Number identical titles in source order so recent activity cannot swap
   // their identities. Reserve a visible suffix even when a long title clips.
@@ -50,6 +51,7 @@ function nativeRows(s:Session,members:ReturnType<typeof nativeMembers>,selected?
 }
 
 function sessionRow(s:Session,selected?:string,expanded=false,forks?:boolean,project?:string){
+  const total=(s.poly?.pending||0)+(s.pendingJobs?.length||0);
   const kind=s.poly?"poly":"native";
   const members=nativeMembers(s);
   const owner=members.find(m=>m.key===s.poly?.owner)?.engine||s.engine;
@@ -71,7 +73,7 @@ function sessionRow(s:Session,selected?:string,expanded=false,forks?:boolean,pro
         ${live!=="idle"&&html`<i class="status ${live}" title="${s.live_detail||state}"></i>`}
       </span>
       <span class="session-title">${s.pinned&&html`<span class="pin-label" title="已置顶">${icon("pin",12)}</span>`}${s.kind_badge&&html`<span class="kind">${s.kind_badge}</span>`}${s.title}</span>
-      ${!!s.poly?.pending&&html`<span class="decision-count" title="等你处理">${s.poly.pending}</span>`}<time datetime="${s.updated}" title="${s.updated}">${updated}</time>
+      ${!!total&&html`<span class="decision-count" title="等你处理">${total}</span>`}<time datetime="${s.updated}" title="${s.updated}">${updated}</time>
     </button>
     <button class="icon-btn session-more" data-action="more-session" data-id="${s.key}" aria-label="会话操作 · ${s.title}"
       aria-controls="session-options" aria-expanded="false" title="会话操作">${icon("dots",16)}</button>
@@ -115,7 +117,7 @@ function sessionRows(id: string, sessions: Session[], state: TreeState, selected
 // The shortcuts have their own ranking, independent of project row order.
 // Share the visible values with the layout comparison used during polling.
 function attentionRows(rows:Session[]){
-  const count=(s:Session)=>Number(s.poly?.pending||0)||s.poly?.requests?.length||0;
+  const count=(s:Session)=>(s.pendingJobs?.length||0)+(s.poly?.pending||s.poly?.requests?.length||0);
   const candidates=rows
     .filter(s=>!s.poly_parent&&(s.live_state==="attention"||count(s)>0))
     .sort((a,b)=>{
@@ -209,7 +211,7 @@ function layout(d:Dashboard,state:TreeState,buckets?:Map<string,Session[]>){
   return JSON.stringify([
     d.projects.map(p=>[p.id,p.parent_id,p.name,p.kind]),
     rows.map(s=>[s.key,s.engine,s.project_id,s.cwd,s.poly_parent,s.session_kind,s.is_sidecar,s.fork_parent,s.pinned,state.activeOnly&&recentSession(s),
-      s.native_steps,s.busy_natives,s.live_detail,s.poly&&[s.poly.owner,s.poly.pending,s.poly.requests?.map(r=>[r.id,r.engine,r.sid]),s.poly.members.map(m=>[m.key,m.label,m.engine,m.last,m.step,m.viewOnly,m.failed,m.clock])]]),
+      s.native_steps,s.busy_natives,s.live_detail,s.pendingJobs,s.poly&&[s.poly.owner,s.poly.pending,s.poly.requests?.map(r=>[r.id,r.engine,r.sid]),s.poly.members.map(m=>[m.key,m.label,m.engine,m.last,m.step,m.viewOnly,m.failed,m.clock])]]),
     attentionRows(rows),d.matched_projects,d.session_page?.matched,d.session_page?.max,
     d.tasks.some(t=>!ids.has(t.project_id))
   ]);

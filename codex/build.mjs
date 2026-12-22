@@ -33,7 +33,7 @@ await json(join(plugin,".mcp.json"),{
   mcpServers:{"agent-hub":{command:"./bin/agent-hub",args:[],cwd:".",startup_timeout_sec:30}}
 });
 const launcher=join(plugin,"bin/agent-hub");
-await writeFile(launcher,["#!/bin/sh","set -eu",'umask 077','export POLY_HUB_CODEX=1','cd "$(dirname "$0")/.."',
+await writeFile(launcher,["#!/bin/sh","set -eu",'umask 077','export POLY_HUB_CODEX=1 PYTHONDONTWRITEBYTECODE=1','cd "$(dirname "$0")/.."',
   'export PATH="$HOME/.local/bin:$HOME/.kimi-code/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"',
   'exec node server/index.mjs --data-dir="${AGENT_HUB_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/agent-hub}"',
   ""].join("\n"));

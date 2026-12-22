@@ -16,6 +16,13 @@ const dom = new JSDOM(readFileSync("preview.html","utf8"),{
       question:"本地测试 "+i,scope,kind:scope==="ask"?"ask":"confirm",engine:"codex",id:"demo"+i,token:"t"+i,
       session:"test",cwd:"/fixture",detail:"test "+i,options:["按日","按月"],step:2
     }));
+    for(const i of [0,1,2])w.previewInputs.push({
+      question:"请求执行一次操作",scope:"once",kind:"confirm",engine:"agy",id:"agy"+i,token:"r"+i,
+      session:"test",cwd:"/fixture",detail:"pwd",options:[],step:1,rules:[
+        {kind:"allow_always",name:"Always allow <sample> command(pwd)",ref:"allow-ref"},
+        {kind:"reject_always",name:"Always deny command(pwd)",ref:"deny-ref"}
+      ]
+    });
     Object.assign(w.HTMLDialogElement.prototype,{
       show(){this.setAttribute("open","")}, showModal(){this.setAttribute("open","")}, close(){this.removeAttribute("open")}
     });
@@ -58,6 +65,26 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
    await click('#native-decision '+(deny?'[data-no]':'[data-yes]'));
    assert.deepEqual(JSON.parse(last("app_dispatch").session_id),{action:"answer_native",job:"demo"+i,token:"t"+i,
      choice:deny?"no":"yes",text:i===4?"按日":""});
+ }
+ for(const i of [0,1,2]){
+   const n=w.calls.filter(c=>c.name==="app_dispatch").length;
+   await click("#pending-native [data-id=agy"+i+"]");
+   const panel="#native-decision ";
+   assert.equal($(panel+"[data-yes]").textContent,"确认这一次");
+   assert.equal(d.querySelector(panel+"sample"),null);
+   await click(panel+"summary");
+   await click(panel+'[data-rule="'+(i===1?1:0)+'"]');
+   assert.equal(w.calls.filter(c=>c.name==="app_dispatch").length,n);
+   assert.ok($(panel+"[data-yes]").hidden);
+   assert.match($(panel+".rule-review bdi").textContent,/command\(pwd\)/);
+   assert.equal($(panel+"[data-confirm-rule]").textContent,i===1?"确认始终拒绝":"确认始终允许");
+   if(i===2){
+     await click(panel+"[data-back]");
+     assert.ok($(panel+"[data-confirm-rule]").hidden);
+     await click(panel+"[data-yes]");
+   }else await click(panel+"[data-confirm-rule]");
+   assert.deepEqual(JSON.parse(last("app_dispatch").session_id),{action:"answer_native",job:"agy"+i,token:"r"+i,
+     choice:i===1?"no":"yes",text:["allow-ref","deny-ref",""][i]});
  }
  assert.ok($("#pending-native").hidden);
  const previousProject=$('#new-project').value;

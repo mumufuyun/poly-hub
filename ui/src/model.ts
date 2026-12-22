@@ -84,6 +84,7 @@ export interface Project {
 }
 
 export interface Session {
+  pendingJobs?:string[];
   library_scope?: Engine | "";
   is_sidecar?:boolean;
   session_kind?:string;
@@ -150,10 +151,11 @@ export const jobStates = {
 };
 export type ForkLink = { fork_job_id?:string; fork_status?:keyof typeof jobStates };
 export interface JobSummary extends Execution, ForkLink {
+  stop_state?:import("./execution").StopState;
   coordinating?:boolean;
   relay_mode?:"call"|"handoff"|"";
   round_no?:number;
-  native_delivery?:{phase:"confirm"|"approved"|"submitting"|"pending"|"withdraw"|"active";reason?:string;token?:string};
+  native_delivery?:{phase:"confirm"|"approved"|"submitting"|"pending"|"withdraw"|"active";waiting?:string;reason?:string;token?:string};
   writer_conflict?:boolean;
   can_fork?:boolean;
   task_links?: TaskLink[];
@@ -177,9 +179,12 @@ export interface JobSummary extends Execution, ForkLink {
 }
 
 export interface Job extends JobSummary { output:string; fork_from_job?:string }
-export type JobStatus=Pick<JobSummary,"coordinating"|"id"|"project_id"|"task_id"|"engine"|"session_id"|"resolved_session_id"|"status"|"started_at"|"created_at">;
+export type JobStatus=Pick<JobSummary,"stop_state"|"coordinating"|"id"|"project_id"|"task_id"|"engine"|"session_id"|"resolved_session_id"|"status"|"started_at"|"created_at">;
 
 export interface Dashboard {
+  setup?:{revision:number; lead?:Engine};
+  interaction_version?:number;
+  agy_access?:{reason:string;workspaces:Record<string,{reason?:string;choice?:"follow"|"cli"|""}>};
   turns_version?:number;
   harness_projects_version?: number;
   mention_routing?: number;
@@ -256,7 +261,7 @@ export function matchesProjectFilter(projects: Project[], itemProjectId: string,
 }
 
 export function rowState(s:Session):Session["live_state"]{
-  if(s.live_state==="attention"||s.poly?.pending||s.poly?.requests?.length)return "attention";
+  if(s.pendingJobs?.length||s.live_state==="attention"||s.poly?.pending||s.poly?.requests?.length)return "attention";
   return s.busy_natives?.length?"running":s.live_state;
 }
 export const recentSession=(s:Session)=>!!s.pinned||s.is_active||rowState(s)!=="idle";

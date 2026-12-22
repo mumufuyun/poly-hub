@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
 from pathlib import Path
 import json,os,re,time,uuid
 import hub_store as hs
+import group_control as groups
 import agy_review
 import mention_routes
 import runtime_options as options
@@ -152,18 +153,18 @@ def part(db,jid):
 
 
 def job_list(db,gid):
-    jobs={r["position"]:dict(r) for r in db.execute("""SELECT p.position,p.role,j.id,j.status,j.output,j.error,
+    jobs={r["position"]:groups.public_job(r) for r in db.execute("""SELECT p.position,p.role,j.id,j.status,j.stop_state,j.native_json,j.output,j.error,
         j.engine,coalesce(nullif(j.resolved_session_id,''),j.session_id) sid,j.model,j.reasoning_effort FROM studio_parts p JOIN jobs j ON j.id=p.job
-        WHERE p.run=? ORDER BY p.position""",(gid,))}
+        WHERE p.run=? AND p.position>=-2 ORDER BY p.position""",(gid,))}
     row=db.execute("SELECT context FROM studio_runs WHERE id=?",(gid,)).fetchone()
     if row:
         for pos,jid in json.loads(row[0]).get("reuse",{}).items():
-            old=db.execute("""SELECT p.position,p.role,j.id,j.status,j.output,j.error,j.engine,
+            old=db.execute("""SELECT p.position,p.role,j.id,j.status,j.stop_state,j.native_json,j.output,j.error,j.engine,
                 j.resolved_session_id sid,j.model,j.reasoning_effort FROM studio_parts p
                 JOIN jobs j ON p.job=j.id WHERE j.id=? AND p.position=? AND p.role='delegate'
                 AND j.status IN ('done','failed','cancelled')""",(jid,int(pos))).fetchone()
             if not old or int(pos) in jobs:raise ValueError("原步骤记录已发生变化")
-            jobs[int(pos)]=dict(old,reused=True)
+            jobs[int(pos)]=dict(groups.public_job(old),reused=True)
     return jobs
 
 
@@ -263,23 +264,54 @@ def retry(api,db,directory,p):
         title="重试第 "+str(index)+" 步" if before else "继续第 "+str(index)+" 步"
         if search:title+="（允许本次文件名查找）"
         if len(todo)>1:title+="，成功后继续第 "+"、".join(map(str,todo[1:]))+" 步"
-        target=lead["native"]
-        if not target and jobs.get(-2,{}).get("role")=="internal_summary" and lead["session_id"]:
-            target=lead["engine"]+":"+lead["session_id"]
-        if target:
-            poly.assert_available(db,target,root)
-            member=poly.member(db,target)
-            if not member or member["root"]!=root or poly.split(target)[0]!=lead["engine"]:
-                raise ValueError("汇总会话已变化，请刷新")
-        spec=dict(root=root,kind="say" if target==room["owner"] else "call",target=target,engine=lead["engine"],
-                  version=p["version"],project_id=run["project"],prompt=title,mention=data["seats"],
-                  context_mode="mentions",include=False,token=retry_key(jid),retry_graph=data)
-        if data.get("reply_source"):
-            refs,_=poly_context.reply_binding(db,data["reply_source"])
-            if refs:spec.update(reply_to=refs,kind="call")
-        return api.spawn_job(db,directory,engine=lead["engine"],session_id=poly.split(target)[1] if target else "",
-            project_id=run["project"],cwd=lead["cwd"],extra_dirs=json.loads(lead["extra_dirs_json"]),
-            model=lead["model"],reasoning_effort=lead["reasoning_effort"],prompt=title,poly_spec=spec)
+        return _resume_plan(api,db,directory,room,run,lead,data,title)
+
+
+def resume_stopped(api,db,directory,run,jid):
+    """Explicit continuation creates a new main turn with frozen successful evidence."""
+    room=poly.room(db,run["root"])
+    lead=db.execute("""SELECT j.*,e.native FROM jobs j JOIN poly_events e ON e.job=j.id
+        WHERE j.id=? AND e.root=? AND j.status='cancelled'""",(jid,run["root"])).fetchone()
+    if not room or not lead or room["project"]!=run["project"]:
+        raise ValueError("会话已变化，请重新核对")
+    poly.assert_available(db,run["root"],run["root"])
+    data=json.loads(run["context"])
+    check_replies(db,data)
+    jobs=job_list(db,run["id"])
+    # Never reuse partial outputs, propagate a one-time authorization, or
+    # expand a prior retry to include unrelated steps that were skipped.
+    data.pop("search",None)
+    data["reuse"]={str(i):j["id"] for i,j in jobs.items()
+                   if i>0 and (j["status"]=="done" or j.get("reused"))}
+    if data["steps"]:
+        data["todo"]=[i for i,step in enumerate(data["steps"],1)
+                      if not step.get("skip") and str(i) not in data["reuse"]]
+    data.setdefault("original",run["prompt"])
+    for i in data.get("todo",range(1,len(data["seats"])+1)):
+        seat=data["seats"][i-1]
+        options.validate(seat["engine"],directory,seat.get("model",""),seat.get("reasoning_effort",""))
+    return _resume_plan(api,db,directory,room,run,lead,data,"继续编排 · "+run["prompt"][:100])
+
+
+def _resume_plan(api,db,directory,room,run,lead,data,title):
+    jid,root=lead["id"],run["root"]
+    target=lead["native"]
+    if not target and lead["session_id"]:
+        target=lead["engine"]+":"+lead["session_id"]
+    if target:
+        poly.assert_available(db,target,root)
+        member=poly.member(db,target)
+        if not member or member["root"]!=root or poly.split(target)[0]!=lead["engine"]:
+            raise ValueError("汇总会话已变化，请刷新")
+    spec=dict(root=root,kind="say" if target==room["owner"] else "call",target=target,engine=lead["engine"],
+              version=room["version"],project_id=run["project"],prompt=title,mention=data["seats"],
+              context_mode="mentions",include=False,token=retry_key(jid),retry_graph=data)
+    if data.get("reply_source"):
+        refs,_=poly_context.reply_binding(db,data["reply_source"])
+        if refs:spec.update(reply_to=refs,kind="call")
+    return api.spawn_job(db,directory,engine=lead["engine"],session_id=poly.split(target)[1] if target else "",
+        project_id=run["project"],cwd=lead["cwd"],extra_dirs=json.loads(lead["extra_dirs_json"]),
+        model=lead["model"],reasoning_effort=lead["reasoning_effort"],prompt=title,poly_spec=spec)
 
 
 def progress(db,jid):
@@ -292,6 +324,7 @@ def progress(db,jid):
     available=lead["status"] in ("done","failed") and not db.execute(
         "SELECT 1 FROM studio_runs WHERE token=?",(retry_key(jid),)).fetchone()
     stages=[]
+    control=groups.describe(db,run)
     for index,seat in enumerate(graph["seats"],1):
         node=graph["steps"][index-1] if graph["steps"] else {}
         job=jobs.get(index,{})
@@ -306,11 +339,13 @@ def progress(db,jid):
         stages.append(dict(**seat,step=index,denied=denied,retry=retry_steps,search=search,runtime=runtime,
           reused=bool(job.get("reused")),route=("resume" if node.get("target") else "new") if job else "",access=node.get("access"),task=node.get("task",""),after=node.get("after",[]),
           status=job.get("status","skipped" if node.get("skip") or not active else "pending"),
+          stop_state=job.get("stop_state",""),can_retry=bool(control["can_retry"] and
+          job.get("status")=="cancelled" and not job.get("reused")),
           job=job.get("id",""),sid=job.get("sid",""),error=agy_review.RUNTIME_ERROR if runtime else node.get("skip") or job.get("error","")[:300],
           output=workflow.compact(job.get("output",""),1500)))
     phase="planning" if not graph["steps"] else "working" if any(s["status"] in ("pending","queued","running") for s in stages) else "summary"
     if lead["status"]=="waiting":phase="waiting"
-    return dict(phase=phase if active else lead["status"],steps=stages,lead=jid,
+    return dict(run=run["id"],control=control,phase=phase if active else lead["status"],steps=stages,lead=jid,
                 summary_waiting=active and phase=="summary" and poly.coordinating(db,jid))
 
 
@@ -431,6 +466,9 @@ def claim_summary(db,lead,run,sid):
         with db:
             db.execute("BEGIN IMMEDIATE")
             ensure_active(db,jid)
+            if groups.gate(db,run["id"]):
+                groups.park(db,jid)
+                return None
             room=poly.room(db,run["root"])
             if not room or room["project"]!=lead["project_id"]:
                 raise ValueError("主会话归属已变化，未发送汇总")
@@ -450,7 +488,7 @@ def claim_summary(db,lead,run,sid):
             db.execute("UPDATE poly_leads SET phase='ready' WHERE job=? AND phase='delegating'",(jid,))
         # A separate process can cancel this job or answer a pending native
         # approval while we wait. Keep polling read-only until the thread frees.
-        while poly.session_busy(db,lead["engine"],sid,jid):
+        while poly.session_busy(db,lead["engine"],sid,jid) and not groups.gate(db,run["id"]):
             ensure_active(db,jid)
             time.sleep(delay)
             delay=min(.7,delay*1.4)
@@ -460,17 +498,17 @@ def execute(db,directory,lead,run,execute_one):
     """One supervising worker, with a separate normal job/CLI per delegate."""
     data=json.loads(run["context"])
     existing=job_list(db,run["id"])
-    if data.get("steps") and -1 in existing or (data.get("todo") and any(i>0 and not j.get("reused") for i,j in existing.items())):
+    if data.get("steps"):
         steps=data["steps"]
-        todo=set(data.get("todo") or range(1,len(steps)+1))
+        todo=set(data.get("todo",range(1,len(steps)+1)))
         todo={i for i in todo if (i not in existing and not steps[i-1].get("skip")) or existing.get(i,{}).get("status")=="waiting"}
-    elif data.get("todo"):
-        steps=data["steps"]
-        todo=set(data["todo"])
     else:
         with db:
             db.execute("BEGIN IMMEDIATE")
             ensure_active(db,lead["id"])
+            if groups.gate(db,run["id"]):
+                groups.park(db,lead["id"])
+                return
             check_replies(db,data)
             planner=enqueue(db,directory,lead,run,-1,dict(lead),plan_prompt(run,data),"context")
         execute_one(directory,planner)
@@ -490,11 +528,21 @@ def execute(db,directory,lead,run,execute_one):
                 jobs=job_list(db,run["id"])
                 launch=[];before=len(todo)
                 waiting_on=[]
-                for i in sorted(todo):
+                paused=bool(groups.gate(db,run["id"]))
+                if paused and not running:
+                    publish(db,run,data)
+                    groups.park(db,lead["id"])
+                    return
+                for i in ([] if paused else sorted(todo)):
                     step=steps[i-1]
                     seat=data["seats"][i-1]
                     deps=step["after"]
-                    if any(steps[k-1].get("skip") or (k in jobs and jobs[k]["status"] in ("failed","cancelled")) for k in deps):
+                    # A user stop only blocks its descendants. Independent work
+                    # remains eligible and failed (rather than stopped) branches
+                    # retain the existing skip-and-summarize behavior.
+                    if any(k in jobs and (jobs[k]["status"]=="cancelled" or jobs[k]["stop_state"]=="unconfirmed")
+                           for k in deps):continue
+                    if any(steps[k-1].get("skip") or (k in jobs and jobs[k]["status"]=="failed") for k in deps):
                         step["skip"]="前序步骤未完成，已跳过"
                         todo.remove(i)
                         continue
@@ -528,14 +576,16 @@ def execute(db,directory,lead,run,execute_one):
                 if waiting_on:
                     # Keep pinned workers on their own thread; other ready
                     # steps above were still eligible to run in parallel.
-                    while all(poly.session_busy(db,eng,sid,lead["id"]) for eng,sid in waiting_on):
+                    while not groups.gate(db,run["id"]) and all(poly.session_busy(db,eng,sid,lead["id"]) for eng,sid in waiting_on):
                         ensure_active(db,lead["id"])
                         time.sleep(.35)
                     continue
+                if _wait_for_retry(db,run,lead["id"]):return
                 raise ValueError("没有可继续的步骤，协作已停止")
     ensure_active(db,lead["id"])
     jobs=job_list(db,run["id"])
     if dialogue.checkpoint(db,lead["id"]):return
+    if _wait_for_retry(db,run,lead["id"]):return
     results=[]
     for i,step in enumerate(steps,1):
         j=jobs.get(i,{})
@@ -546,10 +596,14 @@ def execute(db,directory,lead,run,execute_one):
     return results
 
 
-def cancel_children(db,lead_id,ts):
-    run=part(db,lead_id)
-    if not run or run["part_role"]!="lead":return
-    for j in db.execute("""SELECT j.id,j.pid FROM jobs j JOIN studio_parts p ON p.job=j.id
-        WHERE p.run=? AND p.position!=0 AND j.status IN ('queued','running','waiting')""",(run["id"],)).fetchall():
-        db.execute("UPDATE jobs SET status='cancelled',error='协作已停止',finished_at=? WHERE id=?",(ts,j["id"]))
-        if j["pid"]:hs.terminate_process_group(j["pid"])
+def _wait_for_retry(db,run,lead):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        ensure_active(db,lead)
+        if groups.gate(db,run["id"]) or db.execute("""SELECT 1 FROM studio_parts p JOIN jobs j
+            ON p.job=j.id WHERE p.run=? AND p.position>0
+            AND (j.status IN ('cancelled','waiting') OR j.stop_state='unconfirmed')""",
+            (run["id"],)).fetchone():
+            groups.park(db,lead)
+            return True
+    return False

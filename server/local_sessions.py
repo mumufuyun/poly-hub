@@ -301,8 +301,8 @@ def list_kimi_sessions(query: str = "", limit: int = 15, include_archived: bool 
     collected: list[dict] = []
     try:
         lines = KIMI_SESSION_INDEX.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        return []
+    except OSError as exc:
+        raise OSError("Kimi Code 会话索引读取失败") from exc
 
     for line in lines:
         line = line.strip()
@@ -362,7 +362,9 @@ def list_dsh_sessions(query: str = "", limit: int = 15) -> list[dict]:
     for p in DSH_SESSION_CACHE_DIR.glob("*.json"):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError as exc:
+            raise OSError("DeepSeek 会话索引读取失败") from exc
+        except json.JSONDecodeError:
             continue
         sid = p.stem
         rec = data.get("record") or {}

@@ -1,3 +1,6 @@
+import {firstRun} from "./first-run";
+import {accessPicker,accessChoice,markSessions,renderInputs,renderDecision,pruneInputs,type NativeInput} from "./interactions";
+import {controlGroup,openOwner,stopping,type StopState} from "./execution";
 import {RunProgress} from "./run-progress";
 import {TurnControls,type Intent} from "./turns";
 import {showDecisions,replyArgs,sharedView,savedResponses,restoreResponses} from "./dialogue";
@@ -72,7 +75,7 @@ type Snapshot = {
   lastLaunch:string;drafts:Map<string,Draft>;conversation?:Conversation;
   data:Dashboard;choices:Map<string,Choice>;native?:NativeSnapshot;
 };
-const version="2.6.0";
+const version="2.9.0";
 start(version,()=>new App({ name:"Poly Hub",version },{}),mount);
 
 function mount(app:App,restore?:Snapshot){
@@ -131,6 +134,18 @@ let revealScope = true;
 const narrow = matchMedia("(max-width: 819.98px)");
 
 paint("app", shell);
+let primed=false;
+const welcome=firstRun(tool,receipt=>{
+  if(receipt?.lead && primed && !current && !newPrompt.value && !data?.setup?.lead)
+    setEngine(newEngine,receipt.lead);
+  if(receipt?.added.length && !current && !newPrompt.value){
+    state.activeProjectOrSpaceId=receipt.added[0];
+    state.expanded.add(receipt.added[0]);
+    state.activeOnly=false;
+    revealScope=true;
+  }
+  void refresh();
+});
 installChoiceMenu();
 watchOverflow(byId("app"));
 const search = byId<HTMLInputElement>("session-search");
@@ -222,6 +237,9 @@ function drawComposer(){
   const hint=flow.active?"输入编排目标…":"输入任务，@ 助手一起完成…";
   if(newPrompt.placeholder!==hint)newPrompt.placeholder=hint;
   const pid=newProject.value;
+  const paths=directories(folders);
+  accessPicker(newForm,newEngine.value as Engine,pid,data.interaction_version===1&&!flow.active&&!mentions(newPrompt.value).length,
+    data.agy_access,paths[0]||projectFolders()[0],paths.length>1);
   const origin=byId<HTMLSelectElement>("origin");
   if(flow.active){
     const key=pid+"/"+flow.first;
@@ -355,7 +373,7 @@ function setEngine(select: HTMLSelectElement, engine: Engine) {
   if(select===replyEngine){
     for(const b of assistantMenu.querySelectorAll("button"))b.setAttribute("aria-pressed",String(b.dataset.engine===engine));
   }
-  if (connected) setupChoices(select);
+  if (connected&&primed) setupChoices(select);
 }
 
 function originalChoice(c:Conversation,engine:Engine){
@@ -589,7 +607,7 @@ function drawPoll() {
 }
 function schedulePoll() {
   window.clearTimeout(pollTimer);
-  if (!auto || !connected || serviceOffline || document.hidden) return;
+  if (welcome.open || !auto || !connected || serviceOffline || document.hidden) return;
   const busy = turns.active || data?.counts.active_jobs || data?.counts.running_sessions || (current && activeJob(current));
   pollTimer = window.setTimeout(() => refresh(true), busy ? 3000 : 10000);
 }
@@ -601,61 +619,52 @@ function showNotice() {
   paint("notice", html`${fetchError ? html`<span class="clip" title="${fetchError}">${fetchError}</span><button data-action="refresh">重试</button>` : warning}`);
 }
 
-type NativeInput={id:string;engine:Engine;project:string;cwd:string;session:string;step:number;token:string;
-  kind:"ask"|"confirm";scope?:"once"|"turn"|"session"|"policy";question:string;detail:string;options:string[]};
 let pendingNative:NativeInput[]=[];
+function drawInputs(){
+  const c=current;
+  renderInputs(pendingNative,c?.poly?.root||"",c?.session?.key||"",c?.job?.id||"",respond);
+  if(c)drawCanvasContext(c);
+  drawWaitStates();
+}
+function drawWaitStates(){
+  const jobs=new Map(pendingNative.map(p=>[p.id,p]));
+  for(const el of byId("transcript").querySelectorAll<HTMLElement>(".run-toggle[data-id]")){
+    const x=jobs.get(el.dataset.id||"");
+    if(x)el.dataset.waiting=x.kind==="external"?x.question:x.kind==="ask"?"等待回答":"等待确认";
+    else delete el.dataset.waiting;
+  }
+}
 function nativeInputs(snapshot: {pending_inputs?:NativeInput[]}){
-  const area=byId("pending-native");
   const box=byId<HTMLDialogElement>("native-decision");
-  const entries=snapshot.pending_inputs||[];
-  if(box.open&&!entries.some(x=>x.token===box.dataset.token))box.close();
-  if(entries.length===pendingNative.length&&entries.every((x,i)=>x.token===pendingNative[i].token))return;
-  pendingNative=entries;
-  area.hidden=!entries.length;
-  paint("pending-native",html`${entries.map(x=>html`<button type="button" data-action="native-review" data-id="${x.id}">
-    ${engineIcon(x.engine)}<span class="clip">${engines[x.engine]} · ${x.question}</span>${icon("right",14)}</button>`)}`);
+  pendingNative=snapshot.pending_inputs||[];
+  if(box.open&&!pendingNative.some(x=>x.token===box.dataset.token))box.close();
+  pruneInputs(pendingNative);
+  drawInputs();
+}
+async function respond(x:NativeInput,yes:boolean,text:string){
+  if(!pendingNative.some(p=>p.id===x.id&&p.token===x.token))throw Error("请求已变化，请刷新");
+  const external=x.kind==="external";
+  await tool("app_dispatch",{engine:"poly",prompt:"",session_id:JSON.stringify({
+    action:external?"open_owner":"answer_native",job:x.id,token:x.token,...external?{}:{choice:yes?"yes":"no",text}
+  })});
+  const box=byId<HTMLDialogElement>("native-decision");
+  if(box.open&&box.dataset.token===x.token)box.close();
+  if(!external)nativeInputs({pending_inputs:pendingNative.filter(p=>p.token!==x.token)});
+  await refresh(true);
 }
 function reviewNative(id:string){
   const x=pendingNative.find(x=>x.id===id);
   if(!x)throw Error("请求已变化，请刷新");
   const box=byId<HTMLDialogElement>("native-decision");
-  const ask=x.kind==="ask";
-  const approve={once:"确认这一次",turn:"允许本轮",session:"允许本次会话",policy:"同意修改规则"}[x.scope||"once"];
-  box.dataset.token=x.token;
-  paint("native-decision",html`<form>
-    <header><strong>${engines[x.engine]}</strong> ${x.step?"第 "+x.step+" 步":""}<button type="button" aria-label="稍后处理" data-later>×</button></header>
-    <h2 id="native-question">${x.question}</h2>
-    <p>${x.cwd} ${x.session?" · "+x.session:""}</p>
-    ${x.detail.trim()&&html`<pre>${x.detail}</pre>`}
-    ${ask&&html`${x.options.map((v,i)=>html`<button type="button" data-choice="${i}">${v}</button>`)}
-    <textarea aria-label="补充回答" placeholder="输入回答" rows="3"></textarea>`}
-    <div role="alert"></div>
-    <footer><button type="button" data-no>拒绝</button><button type="button" class="primary" data-yes>${ask?"提交回答":approve}</button></footer>
-  </form>`,true);
-  const text=box.querySelector("textarea");
-  box.querySelector<HTMLButtonElement>("[data-later]")!.onclick=()=>box.close();
-  box.querySelectorAll<HTMLButtonElement>("[data-choice]").forEach(b=>b.onclick=()=>{if(text)text.value=x.options[Number(b.dataset.choice)]});
-  const buttons=box.querySelectorAll("button");
-  const alert=box.querySelector<HTMLElement>("[role=alert]")!;
-  async function sendAnswer(choice:"yes"|"no"){
-    if(!x||!box.open||box.dataset.token!==x.token)return;
-    if(ask&&choice==="yes"&&!text?.value.trim()){alert.textContent="请先回答问题";return}
-    buttons.forEach(b=>b.disabled=true);
-    try{
-      await tool("app_dispatch",{engine:"poly",prompt:"",session_id:JSON.stringify({action:"answer_native",
-        job:x.id,token:x.token,choice,text:choice==="yes"?text?.value.trim()||"":""})});
-      if(box.dataset.token===x.token)box.close();
-      nativeInputs({pending_inputs:pendingNative.filter(item=>item.token!==x.token)});
-    }catch(e){alert.textContent=e instanceof Error?e.message:String(e)}
-    finally{buttons.forEach(b=>b.disabled=false);await refresh(true)}
-  }
-  box.querySelector<HTMLButtonElement>("[data-yes]")!.onclick=()=>void sendAnswer("yes");
-  box.querySelector<HTMLButtonElement>("[data-no]")!.onclick=()=>void sendAnswer("no");
+  renderDecision(box,x,respond,true);
   box.showModal();
 }
 function drawDashboard(d: Dashboard) {
   nativeInputs(d as Dashboard & {pending_inputs?:NativeInput[]});
+  markSessions(d,pendingNative);
   data = d;
+  byId("maintenance").querySelector<HTMLElement>('[data-action="scan"]')!.hidden=!!d.setup&&d.setup.revision>=0;
+  byId("missing-assistant").hidden=!d.setup||!engineIds.every(e=>d.engines[e]?.available===false);
   indexSessions(d.sessions);
   if(!loadedProjectFolds){
     loadedProjectFolds=true;
@@ -728,7 +737,7 @@ function drawDashboard(d: Dashboard) {
   drawDrawer();
   for (const node of document.querySelectorAll<HTMLButtonElement>("[data-ready]")) node.disabled = false;
   loadTurns(current);
-  if (current) drawControls(current);
+  if (current){drawControls(current);drawCanvasContext(current)}
   if (initialTab) {
     if(initialTab==="records")records.reset(initialScope||"all");
     openDrawer(initialTab);
@@ -745,7 +754,7 @@ function drawDashboard(d: Dashboard) {
 
 // Every snapshot covers all projects. Only the handoff document follows the selection.
 async function refresh(withDetail = false) {
-  if (!connected || serviceOffline) return;
+  if (welcome.open || !connected || serviceOffline) return;
   window.clearTimeout(pollTimer);
   const version = ++dashboardVersion;
   const scope = drawerTab==="handoff" || initialTab==="handoff" ? documentScope ?? state.activeProjectOrSpaceId : "";
@@ -758,6 +767,18 @@ async function refresh(withDetail = false) {
       pinned_only: state.pinnedOnly,
     });
     if (version !== dashboardVersion) return;
+    if(d.setup?.revision===0){
+      welcome.show(true);
+      return;
+    }
+    if(!primed){
+      primed=true;
+      const lead=d.setup?.lead;
+      const fallback=d.setup&&d.setup.revision>0 ? engineIds.find(e=>d.engines[e]?.available) : undefined;
+      if(!current&&!newPrompt.value&&state.engineFilter==="all"&&(lead||fallback)){
+        setEngine(newEngine,lead&&d.engines[lead]?.available ? lead : fallback||lead!);
+      }else setupChoices(newEngine);
+    }
     displayedScope = scope;
     fetchError = "";
     drawDashboard(d);
@@ -824,7 +845,7 @@ function replyKey(c:Conversation) {
 let current: Conversation | undefined;
 const files=attachReferences(app,tool,()=>current?.job?.cwd||current?.session?.cwd||current?.detail?.session.cwd,notify);
 const studio = new Studio({
-  tool,refresh:()=>refresh(true),notice:notify,trace:showTrace,
+  tool,refresh:()=>refresh(true),notice:notify,trace:showTrace,confirm:confirmAction,
   async visit(key){
     const session=data?.sessions.find(s=>s.key===key);
     if(session){openSession(session);return}
@@ -897,8 +918,14 @@ function drawCanvasContext(c: Conversation) {
   const contextSession = c.session || linked;
   const projectId = contextSession?.project_id || c.job?.project_id;
   const projectName = data?.projects.find(p => p.id === projectId)?.name;
-  const status = c.poly?.requests?.length ? "需要你" : roomBusy(c.poly) ? "运行中" :
-    contextSession?.live_state === "attention" ? "需要你" : contextSession?.live_state === "running" ? "运行中" : "可继续";
+  const ask=!byId("live-questions").hidden||c.poly?.requests?.some(x=>x.state==="open"||x.state==="executing");
+  const active=activeJob(c);
+  const live=c.poly?.events?.filter(e=>["queued","running","waiting"].includes(e.status));
+  const studioBusy=c.poly?.studio?.runs.some(r=>r.stage==="running"||r.parts.some(p=>isActive(p)));
+  const stoppedRoom=!!live&&!live.length&&!studioBusy&&c.poly?.events?.at(-1)?.status==="cancelled"&&
+    !c.poly.more&&!c.session?.busy_natives?.length;
+  const running=active||studioBusy||!stoppedRoom&&contextSession?.live_state==="running";
+  const status=ask?"需要你":running?"运行中":!stoppedRoom&&contextSession?.live_state==="attention"?"需要你":"可继续";
   const statusClass = status === "运行中" ? "running" : status === "需要你" ? "attention" : "idle";
   bar.hidden = false;
   bar.dataset.kind = c.poly ? "main" : c.executionRoot ? "execution" : linked ? "native-child" : "native";
@@ -980,16 +1007,29 @@ function drawControls(c: Conversation) {
   const links=progressLinks(c.detail,c.job);
   const covered=progressView.render(c.session?.key||c.key,links,c.job?.task_id,job);
   const delivery=nativeRun(c)?.delivery;
-  const caption=delivery&&deliveryCaptions[delivery.phase];
-  paint("run-status",c.poly||covered?html``:caption?html`<span class="job-state" role="status">Codex · ${caption}</span>`:runStatus(c.job||job,c.session));
+  const activeDecision=pendingNative.find(x=>x.id===job?.id);
+  const last=c.job||c.detail?.jobs[0];
+  // Imported desktop work has a native conversation but no Hub job. Opening
+  // that session is the only action we can offer without owning its turn.
+  const imported=!c.poly&&!job&&!c.job&&c.engine==="codex"&&!!sid&&c.detail?.session.id===sid&&
+    c.detail.session.live_state==="running"&&!c.detail.session.active_job&&!c.detail.jobs.some(nativeActive);
+  const state=imported?"external":(job as {stop_state?:StopState}|undefined)?.stop_state||
+    data?.jobs.find(j=>j.id===job?.id)?.stop_state||(!job&&last?.stop_state==="unconfirmed"?"unconfirmed":"");
+  const stopped=!imported&&!job&&!c.poly&&last?.status==="cancelled"&&last.engine===c.engine&&
+    !!sid&&(last.resolved_session_id||last.session_id)===sid;
+  const caption=stopping(state)||(activeDecision?(activeDecision.kind==="external"?activeDecision.question:activeDecision.kind==="ask"?"等待回答":"等待确认"):delivery?.waiting||(delivery&&deliveryCaptions[delivery.phase]));
+  paint("run-status",c.poly||covered&&!stopping(state)?html``:caption?html`<span class="job-state" role="status">${engines[activeDecision?.engine||job?.engine||c.engine]} · ${caption}</span>`:runStatus(stopped?last:c.job||job,c.session));
   const timer=byId(covered?"session-route":"run-status").querySelector<HTMLElement>("time:empty");
   if(timer)tickTimer(timer);
   const stop = byId("native-turn");
   const send = byId<HTMLButtonElement>("send");
   const phase=delivery?.phase;
-  stop.toggleAttribute("data-turn-active",!!job&&!c.poly);
+  stop.toggleAttribute("data-turn-active",(!!job||imported)&&!c.poly);
+  stop.dataset.ownerSid=imported?sid:"";
   const stopLabel=phase==="pending"||phase==="submitting"?"撤回":phase==="confirm"?"取消发送":"停止";
   stop.dataset.stopLabel=stopLabel;
+  stop.dataset.stopState=state||"";
+  stop.dataset.resume=stopped?last.id:"";
   stop.dataset.nativeStop=String(phase==="active");
   stop.dataset.turnJob=c.poly?"":job?.id||"";
   stop.dataset.turnStop=phase==="withdraw"?"":stop.dataset.turnJob;
@@ -1010,6 +1050,9 @@ function drawControls(c: Conversation) {
   const busy=roomBusy(room);
   const modern=data?.turns_version===1;
   const steer=c.intent?.kind==="steer";
+  accessPicker(continuation,engine,JSON.stringify([c.key,c.dest,c.reference?.sources.map(x=>x.seq)]),
+    data?.interaction_version===1&&!withTeam&&!steer,data?.agy_access,
+    c.job?.cwd||c.session?.cwd||c.detail?.session.cwd,!!(c.job?.extra_dirs||c.detail?.jobs[0]?.extra_dirs)?.length);
   // @ has its own per-assistant routing. Never fork the summary thread
   // because a previous single-assistant draft requested a separate turn.
   if(withTeam&&room&&c.dest===""){c.dest=undefined;setupChoices(replyEngine)}
@@ -1084,10 +1127,12 @@ function drawConversation(c: Conversation, first = false, expanding = false) {
   drawControls(c);
   syncComposerScope();
   const parent=c.parent||c.executionRoot;
+  drawInputs();
   showDecisions(c.poly||parent?.poly,parent?c.session?.key:undefined);
   reading.render(detail,job,c.continuation,first,atEnd,expanding);
   updatePressed(c.reference);
   turns.mount();
+  drawWaitStates();
   requestAway();
   studio.render(!job?detail:undefined,c.turnCount||16,c.engine,!!c.executionRoot);
   if(management?.view===c&&current===c&&detail){
@@ -1350,6 +1395,7 @@ function switchView(c?: Conversation,resuming=false) {
   studio.leave();
   at.close();
   current = c;
+  drawInputs();
   loadTurns(current);
   closeDrawer();
   closeMobile();
@@ -1646,7 +1692,36 @@ async function visitSource(c:Conversation,seq:number){
     <p>${preview.prompt}</p><pre>${preview.reply}</pre><footer><button autofocus>关闭</button></footer></form>`);
   confirmBox.showModal();
 }
-async function runAction(action: string, id: string, item=current) {
+// Continue in the stopped native thread. This prepares a new, editable
+// message only. Never resubmit the original instruction or replace a draft.
+function draftContinue(c:Conversation,id:string) {
+  if(pending.has(replyKey(c))||draft.value||c.reference||c.intent)
+    throw Error("请先处理输入框中的草稿或引用");
+  if(c.poly){
+    const e=c.poly.events?.find(e=>e.job===id&&e.status==="cancelled"&&!e.coordination);
+    if(!e?.native||!c.poly.members.some(m=>m.key===e.native&&!m.unavailable&&m.engine===e.engine)||
+       c.poly.missing?.includes(e.native))throw Error("原会话暂时不可用，请先刷新");
+    c.dest=e.native;
+    // Keep an unrelated, later answer out of this continuation.
+    includeContext.checked=false;
+    setEngine(replyEngine,e.engine);
+    drawControls(c);
+    if(replyTarget.value!==e.native)throw Error("原会话暂时不可用，请先刷新");
+  }else{
+    const j=c.job||c.detail?.jobs[0];
+    if(!j||j.id!==id||j.status!=="cancelled"||activeJob(c)||j.engine!==c.engine||
+       !(j.resolved_session_id||j.session_id)||(j.resolved_session_id||j.session_id)!==sessionId(c))
+      throw Error("执行记录已更新，请刷新会话");
+    c.dest=undefined;
+    setEngine(replyEngine,c.engine);
+  }
+  draft.value="继续";
+  draft.dispatchEvent(new Event("input",{bubbles:true}));
+  drawControls(c);
+  draft.focus({preventScroll:true});
+  draft.select();
+}
+async function runAction(action: string, id: string, item=current,jobId="") {
   const task = drawerTab==="records"?records.find(id):
     (drawerTab==="trace"&&traceInfo?.task.id===id?traceInfo.task:undefined) || data?.tasks.find(t => t.id === id);
   const project = data?.projects.find(p => p.id === id);
@@ -1654,6 +1729,29 @@ async function runAction(action: string, id: string, item=current) {
   const room=item?.poly||item?.parent?.poly||item?.executionRoot?.poly;
   const control=(args:Record<string,unknown>)=>tool<{root?:string}>("app_dispatch",{
     engine:"poly",prompt:"",session_id:JSON.stringify({root:room?.root,...args})});
+  if(action==="open-codex"){
+    if(!item||item!==current||item.poly||item.engine!=="codex"||!id||sessionId(item)!==id||
+       activeJob(item)||item.detail?.session.live_state!=="running")throw Error("会话已变化，请刷新");
+    await tool("app_dispatch",{engine:"poly",prompt:"",session_id:JSON.stringify({action:"open-owner",sid:id,for_stop:true})});
+    return;
+  }
+  if(action==="open-owner"){await openOwner(tool,id);return}
+  if(action==="draft-continue"){
+    if(item&&current===item)draftContinue(item,id);
+    return;
+  }
+  if(action.startsWith("group-")){
+    const group=item?.poly?.events?.find(e=>e.coordination?.run===id)?.coordination;
+    const op=action.slice(6);
+    if(item!==current||!group||jobId&&!group.steps.some(s=>s.job===jobId&&
+       (op==="retry_step"?s.can_retry:["queued","running","waiting"].includes(s.status))))
+      throw Error("执行记录已变化，请刷新");
+    try{
+      const response=await controlGroup(tool,confirmAction,group,op,jobId);
+      if(response?.message)notify(response.message);
+    }finally{await refresh(true)}
+    return;
+  }
   if(action.startsWith("quote-")){
     if(!item?.poly||current!==item)return;
     if(action==="quote-source")return visitSource(item,Number(id));
@@ -2013,13 +2111,17 @@ async function runAction(action: string, id: string, item=current) {
       const phase=run?.id===id && run.delivery?.phase;
       if(phase==="active"){notify("请在 Codex 原会话停止");return}
       if (!id || !await (phase ? confirmAction("取消本次发送？","若 Codex 已接收，请在原会话中停止。","取消发送"):
-          confirmAction("停止执行？", "当前步骤会中断，后续步骤不会启动。", "停止"))) return;
-      const res = await tool<{ message?: string }>("app_cancel_job", { job_id: id });
-      notify(res.message || "已发送停止请求");
+          confirmAction("停止执行？", "将请求中断当前任务。已完成的操作不会撤销。", "停止"))) return;
+      const res = await tool<{ message?: string;stop_state?:StopState }>("app_cancel_job", { job_id: id });
+      // An in-line status stays current across polls. Avoid a stale "stopping"
+      // toast covering the composer after the request has already finished.
+      if(!res.stop_state||res.stop_state==="external"||res.stop_state==="unconfirmed")
+        notify(res.message||stopping(res.stop_state)||(res.stop_state==="external"?"请在原会话中停止":"已发送停止请求"));
       await refresh(true);
       break;
     }
     case "maintenance": showMaintenance(maintenance.hidden); break;
+    case "assistant-setup": showMaintenance(false);welcome.show(false);break;
     case "new-space": showProject(); break;
     case "new-project": showProject(id); break;
     case "edit-project": if (project) showProject(id, project); break;
@@ -2041,7 +2143,7 @@ async function runAction(action: string, id: string, item=current) {
       newTask(ROOT, false);
       await refresh();
       break;
-    case "scan": await scan(); break;
+    case "scan": if(data?.setup&&data.setup.revision>=0)welcome.show(false);else await scan();break;
     case "apply-scan": {
       const version = modalVersion;
       const result = await tool<{ added: unknown[] }>("app_scan_projects", { apply: true });
@@ -2100,6 +2202,10 @@ async function submit(form: HTMLFormElement, run: boolean) {
   const list = (key: string) => value(key).split(key === "keywords" ? /[\n,，]+/ : /\n+/).map(s => s.trim()).filter(Boolean);
   const project_id = value("project_id");
   const engine = form===continuation?replyEngine.value:value("engine");
+  if(form===newForm&&run&&data?.setup&&!flow.active&&data.engines[engine as Engine]?.available===false){
+    welcome.show(false);
+    throw new Error("未检测到所选助手，已保留草稿");
+  }
   const prompt = String(fd.get("prompt") || "");
   const version = modalVersion;
   if(form.id==="reuse-flow-form"){
@@ -2206,7 +2312,10 @@ async function submit(form: HTMLFormElement, run: boolean) {
   if(invited.length&&form===continuation&&(!current||!sessionId(current)))
     throw new Error("请在主会话中使用 @ 编排");
   at.close();
-  const choice = selection(form);
+  const {args:permissions,commit:commitAccess}=accessChoice(form,engine as Engine);
+  if(permissions.permission_mode&&(!run&&form===newForm||invited.length||data?.interaction_version!==1))
+    throw Error("当前发送方式不能应用所选权限，请核对后重新选择");
+  const choice = {...selection(form),...permissions};
   let started: Job | undefined;
   let target = current;
   if (form === continuation && target) {
@@ -2268,13 +2377,17 @@ async function submit(form: HTMLFormElement, run: boolean) {
         };
         if(modern){
           const result=await turns.submit(method,args,intent);
+          commitAccess();
           if(result.queued){
             finishDraft(target,before,intent,true);
             showQueued(result.queued);
             return;
           }
           job=result.job!;
-        }else ({job}=await tool<{job:Job}>(method,args));
+        }else {
+          ({job}=await tool<{job:Job}>(method,args));
+          commitAccess();
+        }
       }catch(err){
         if(newLock)await refresh(true);
         throw err;
@@ -2317,6 +2430,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
       };
       if(modern){
         const result=await turns.submit("app_dispatch",args,intent,from.sessionId?undefined:target.job?.id);
+        commitAccess();
         if(result.queued){
           finishDraft(target,prompt,intent);
           showQueued(result.queued);
@@ -2324,7 +2438,10 @@ async function submit(form: HTMLFormElement, run: boolean) {
         }
         started=result.job;
         if(current?.key===target.key&&current.intent===intent)current.intent=undefined;
-      }else started=(await tool<{job:Job}>("app_dispatch",args)).job;
+      }else {
+        started=(await tool<{job:Job}>("app_dispatch",args)).job;
+        commitAccess();
+      }
     }
     if(current?.key===target.key)target=current;
     if(current===target){
@@ -2339,6 +2456,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
     if (run) {
       const result=await tool<{job:Job;root?:string;room?:Room}>(invited.length?"app_mention_send":"app_dispatch",
         invited.length?{...payload,prompt:routed,token:requestId(),invited}:payload);
+      commitAccess();
       if(result.root&&result.room){
         const {job,root,room}=result;
         // Only a successful creation can take us out of an incompatible
@@ -2421,6 +2539,7 @@ listen(document,"click", event => {
   const b = element.closest<HTMLButtonElement>("button[data-action]");
   if (!b || b.disabled) return;
   const { action = "", id = "" } = b.dataset;
+  if(action.startsWith("group-"))event.preventDefault();
   if(action==="run-toggle"||action==="native-stop"){
     const box=b.closest(".run-shell");
     const toggle=box?.querySelector<HTMLButtonElement>(".run-toggle");
@@ -2467,7 +2586,7 @@ listen(document,"click", event => {
   }
   const key=action==="reuse-flow"?`preview:${modalVersion}`:
     ["run", "delete-task", "rework", "retry-fresh"].includes(action) ? `task:${id}` : `${action}:${id}`;
-  void once(key, () => runAction(action, id, item));
+  void once(action.startsWith("group-")?"group:"+id:key, () => runAction(action, id, item,b.dataset.job));
 });
 listen(document,"submit", event => {
   const form = event.target as HTMLFormElement;
@@ -2610,7 +2729,7 @@ listen(document,"compositionend", event => {
 });
 
 listen(document,"keydown", event => {
-  if(library.dialog.open||byId<HTMLDialogElement>("studio").open)return;
+  if(welcome.open||library.dialog.open||byId<HTMLDialogElement>("studio").open)return;
   if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented || confirmBox.open || byId<HTMLDialogElement>("queue-edit").open) return;
   const target=event.target;
   const step=target instanceof Element ? target.closest<HTMLElement>(".flow-step") : null;
@@ -2705,7 +2824,7 @@ const runningTimer=window.setInterval(() => {
 }, 1000);
 
 function initialize(scope: unknown, engine: unknown, tab: unknown, explicit=!!scope) {
-  if (current || drawer.open || modal.open) return;
+  if (welcome.open || current || drawer.open || modal.open) return;
   const id = typeof scope === "string" && scope ? scope : ROOT;
   const filter = engineIds.find(e => e === engine) ?? "all";
   const pane = tab==="tasks" || tab==="records" ? "records" : tab==="handoff" ? tab : undefined;
@@ -2727,7 +2846,7 @@ function initialize(scope: unknown, engine: unknown, tab: unknown, explicit=!!sc
     state.activeOnly=false;
     revealMatches=true;
   }
-  setEngine(newEngine, filter === "all" ? "codex" : filter);
+  setEngine(newEngine, filter === "all" ? data?.setup?.lead||"codex" : filter);
   if (connected) void refresh();
 }
 
@@ -2800,7 +2919,7 @@ function boot() {
 
 function connectedView(){
   connected = true;
-  setupChoices(newEngine);
+  if(restore){primed=true;setupChoices(newEngine)}
   applyTheme(app.getHostContext());
   paint("tree", html`<p class="empty">正在读取会话…</p>`);
   if(restore){

@@ -1,13 +1,14 @@
 {
   "name": "poly-hub",
-  "version": "2.6.0",
+  "version": "2.9.0",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "build:desktop": "npm run build && node scripts/desktop.mjs",
     "build:ui": "node ui/build.mjs",
     "test": "npm run build && npm run typecheck && python3 -B scripts/test.py",
-    "build": "npm run build:ui && node codex/build.mjs build/codex && node scripts/antigravity.mjs && node deepseek/build.mjs",
+    "build": "npm run build:ui && node codex/build.mjs build/codex && node scripts/antigravity.mjs && node deepseek/build.mjs && node scix/build.mjs",
     "preview": "node tests/preview.mjs",
     "typecheck": "tsc --strict --target ES2022 --module esnext --moduleResolution bundler --skipLibCheck --lib ES2022,DOM,DOM.Iterable --noEmit ui/src/*.ts codex/WebKitHost.ts",
     "setup:codex": "npm run build && node scripts/install-codex.mjs",

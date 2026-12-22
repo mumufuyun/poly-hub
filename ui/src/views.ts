@@ -37,6 +37,7 @@ function projectSelect(id: string, label: string) {
 }
 
 export const shell = html`
+  <dialog id="first-run" aria-labelledby="on-title"></dialog>
   <div id="shade" hidden></div>
   <aside id="sidebar" aria-label="空间与会话">
     <header class="rail-top row">
@@ -76,15 +77,17 @@ export const shell = html`
         <button id="show-records" data-action="history-records" data-ready disabled>${icon("clock",16)}执行记录</button>
         <button data-action="refresh">${icon("refresh",16)}手动刷新</button>
         <button id="poll" data-action="poll" aria-pressed="true">${icon("pulse",16)}自动同步<i aria-hidden="true"></i></button>
+        <button data-action="assistant-setup">${icon("sessions",16)}助手与项目</button>
         <button data-action="scan">${icon("scan",16)}扫描本地目录</button>
         <button data-action="reset">${icon("refresh",16)}重置默认分类</button>
-        <small id="hub-version">Poly Hub 2.6.0</small>
+        <small id="hub-version">Poly Hub 2.9.0</small>
       </div>
     </footer>
   </aside>
   <main id="main">
     <button type="button" id="toggle" class="icon-btn rail-switch" data-action="sidebar" aria-controls="sidebar" aria-expanded="false" aria-label="展开会话栏" title="展开会话栏" hidden>${icon("side", 21)}</button>
     <div id="notice" role="status"></div>
+    <button hidden id="missing-assistant" data-action="assistant-setup">未检测到可用助手，查看安装方法</button>
     <div id="pending-native" hidden aria-live="polite"></div>
     <section id="new-task" aria-label="新会话">
       <form class="welcome" id="new-form">
@@ -106,7 +109,7 @@ export const shell = html`
             </div>
           </div>
           <div class="entry-bar row">
-            <div id="single-target" class="row">${engineSelect("new-engine")}${modelControls()}</div>
+            <div id="single-target" class="row">${engineSelect("new-engine")}${modelControls()}${accessControl()}</div>
             <div class="row buttons">
               <button type="button" id="ask-new" class="icon-btn" aria-label="@ 助手参与编排" title="@ 助手参与编排" aria-expanded="false">@</button>
               <button type="button" data-action="mode" data-id="flow" aria-pressed="false" aria-controls="workflow" title="退出手动编排" aria-label="退出手动编排" hidden>${icon("close",14)}<span>退出编排</span></button>
@@ -156,6 +159,7 @@ export const shell = html`
       </div>
       <div class="jump-slot"><button data-action="jump-request" id="jump-request" hidden>待处理</button><button id="jump-latest" data-action="jump-latest" aria-controls="stream" hidden>回到最新${icon("down",14)}</button></div>
       <section id="session-route" class="column" aria-label="编排进度与关联会话" hidden></section>
+      <section id="live-questions" aria-live="polite" hidden></section>
       <section id="turn-queue" class="column" aria-label="待发消息" aria-live="polite" hidden></section>
       <div class="reply">
         <form id="continue-form" class="composer column">
@@ -184,7 +188,7 @@ export const shell = html`
                 </div>
               </div>
             </details>
-            ${modelControls()}
+            ${modelControls()}${accessControl()}
             <div class="reply-actions row">
               <button type="button" id="ask-once" title="@ 助手参与编排" aria-label="@ 助手参与编排" aria-expanded="false">@</button>
               <button type="button" id="back-poly" data-action="back-poly" hidden>返回主会话</button>
@@ -291,4 +295,12 @@ export function jobLinks(jobs: JobSummary[]) {
   return html`${jobs.map(j => j.fork_job_id ? forkLink(j,j.prompt) : html`<button class="log-link" data-action="job" data-id="${j.id}">
     ${icon("log")}${jobStates[j.status]}<span class="clip">${promptText(j.prompt)}</span>${duration(j)}${icon("right", 14)}
   </button>`)}`;
+}
+
+function accessControl(){
+  return html`<label class="access-mode" hidden>
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+      <path d="M12 3 4 6v6q1 6 8 9 7-3 8-9V6z"/><path d="m9 12 2 2 4-5"/>
+    </svg><span></span><select aria-label="本次操作权限"></select>
+  </label>`;
 }

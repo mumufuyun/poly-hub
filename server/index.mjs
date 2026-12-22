@@ -61,7 +61,7 @@ function resolveDataDir(argv) {
   }
   return (
     process.env.AGENT_HUB_DATA_DIR ||
-    path.join(os.homedir(), ".gemini", "config", "plugin-data", "agent-hub")
+    path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agent-hub")
   );
 }
 
@@ -70,7 +70,7 @@ const requestedDir = resolveDataDir(process.argv.slice(2));
 const cliDefault = path.join(os.homedir(), ".gemini", "antigravity-cli", "plugin_data", "agent-hub");
 const desktopDefault = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agent-hub");
 const DATA_DIR = path.resolve(requestedDir) === cliDefault &&
-  !existsSync(path.join(cliDefault,"agent_hub.sqlite3")) && existsSync(path.join(desktopDefault,"agent_hub.sqlite3"))
+  !existsSync(path.join(cliDefault,"agent_hub.sqlite3"))
     ? desktopDefault : requestedDir;
 
 async function callBridge(subcmd, args = []) {
@@ -516,6 +516,7 @@ registerAppOnlyTool(
   z.object({
     workspace_approval: legacyWorkspaceApproval,
     return_job_id: z.string().optional(),
+    permission_mode:z.string().optional(),
     engine: z.string(),
     prompt: z.string(),
     project_id: z.string().optional(),
@@ -650,6 +651,12 @@ registerAppOnlyTool(server,"app_open_reference","Open a link the user clicked in
   target:z.string().min(1).max(8192),cwd:z.string().max(4096).optional()
 }).strict(),args=>openReference(args));
 
+privateAction("app_first_run","Check native login or import chosen local projects",z.object({
+  action:z.enum(["detect","preview","finish"]),revision:z.number().int().optional(),
+  engines:z.array(engineId).max(4).optional(),lead:engineId.optional(),
+  projects:z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(2000).optional()
+}).strict(),"first-run");
+
 const replyFields={
   reply_to:z.array(z.number().int().positive()).min(1).max(8).optional(),
   anchor_seq:z.number().int().positive().optional()
@@ -697,7 +704,7 @@ privateAction("app_poly_detail", "Sync public turns of a linked Poly conversatio
 }).strict(),"poly-detail");
 privateAction("app_poly_send", "Send one turn, switch assistant or make a one-off call", z.object({
   workspace_approval: legacyWorkspaceApproval,
-  ...replyFields,root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
+  permission_mode:z.string().optional(),...replyFields,root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
   version:z.number().int().nonnegative(),kind:z.enum(["say","call","native"]),
   continuation_mode:z.enum(["auto","reuse","new","fork"]).default("auto"),
   prompt:z.string().max(48000).regex(/\S/),include:z.boolean().optional(),

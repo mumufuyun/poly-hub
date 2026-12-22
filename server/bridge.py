@@ -19,6 +19,7 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import first_run
 import studio, mentions, session_library, inflight
 import runtime_options as options
 import workflow
@@ -26,6 +27,7 @@ import relay
 import collaboration
 import codex_native
 import live_input
+import agy_policy
 import turns
 import poly
 import os
@@ -337,76 +339,86 @@ def _is_tmp_polling_agy_cli(sess: dict) -> bool:
     return all(c in ("/tmp", "/private/tmp") for c in cwds)
 
 
-def fetch_all_sessions(limit_per_engine: int = 60, include_pings: bool = False) -> tuple[list[dict], dict[str, str]]:
+def fetch_all_sessions(limit_per_engine: int = 60, include_pings: bool = False, *, conn=None, selected=None) -> tuple[list[dict], dict[str, str]]:
     sessions: list[dict] = []
     errors: dict[str, str] = {}
-    agy_projects_meta = ar.load_agy_projects()
-    codex_project_map = load_codex_project_map()
-    codex_active_autos = load_codex_active_automations()
+    state = first_run.preferences(conn) if conn is not None else {"revision": -1}
+    own = set()
+    if state["revision"] >= 0:
+        own = first_run.own_sessions(conn)
+        selected = {e for engines in state.get("imports", {}).values() for e in engines} | {e for e, _ in own}
+    allowed = set(ENGINES if selected is None else selected)
 
     # 1. Antigravity (including scheduled sidecars, excluding /tmp Feishu polling noise)
-    try:
-        agy_cap = max(limit_per_engine, 100)
-        agy_items = ar.list_agy_sessions(query="", limit=max(agy_cap * 4, 320), include_sidecars=True)
-        kept_agy = 0
-        for item in agy_items:
-            pname = (item.get("project") or "").strip()
-            if pname in IGNORED_AGY_SIDECARS:
-                continue
-            item.setdefault("cwd", item.get("workspace") or "")
-            if _is_tmp_polling_agy_cli(item):
-                continue
-            if _is_healthcheck_ping(item.get("title") or "", item.get("preview") or ""):
-                item["is_micro_ping"] = True
-                if not include_pings:
+    if "agy" in allowed:
+        try:
+            agy_projects_meta = ar.load_agy_projects()
+            agy_cap = max(limit_per_engine, 100)
+            agy_items = ar.list_agy_sessions(query="", limit=max(agy_cap * 4, 320), include_sidecars=True)
+            kept_agy = 0
+            for item in agy_items:
+                pname = (item.get("project") or "").strip()
+                if pname in IGNORED_AGY_SIDECARS:
                     continue
-            pid = item.get("project_id") or ""
-            is_sidecar = bool(agy_projects_meta.get(pid, {}).get("is_sidecar"))
-            item["is_sidecar"] = is_sidecar
-            if is_sidecar:
-                item["is_scheduled"] = True
-                item["session_kind"] = "scheduled"
-                item["kind_badge"] = "定时任务"
-            sessions.append(item)
-            kept_agy += 1
-            if kept_agy >= agy_cap:
-                break
-    except Exception as exc:
-        errors["agy"] = str(exc)
+                item.setdefault("cwd", item.get("workspace") or "")
+                if _is_tmp_polling_agy_cli(item):
+                    continue
+                if _is_healthcheck_ping(item.get("title") or "", item.get("preview") or ""):
+                    item["is_micro_ping"] = True
+                    if not include_pings:
+                        continue
+                pid = item.get("project_id") or ""
+                is_sidecar = bool(agy_projects_meta.get(pid, {}).get("is_sidecar"))
+                item["is_sidecar"] = is_sidecar
+                if is_sidecar:
+                    item["is_scheduled"] = True
+                    item["session_kind"] = "scheduled"
+                    item["kind_badge"] = "定时任务"
+                sessions.append(item)
+                kept_agy += 1
+                if kept_agy >= agy_cap:
+                    break
+        except Exception as exc:
+            errors["agy"] = str(exc)
 
     # 2. Codex (regular + optional managed sessions + active Codex automations)
-    try:
-        codex_items = codex_threads(max(limit_per_engine, 100))
-        seen_codex: set[str] = set()
-        for c in codex_items:
-            cid = c["id"]
-            if _is_healthcheck_ping(c.get("title") or "", c.get("preview") or ""):
-                c["is_micro_ping"] = True
-                if not include_pings:
-                    continue
-            c_projs = codex_project_map.get(cid, [])
-            if c_projs:
-                c["codex_projects"] = c_projs
-                if not c.get("project"):
-                    c["project"] = c_projs[0]
-            auto = codex_active_autos.get(cid)
-            if auto:
-                c["is_scheduled"] = True
-                c["session_kind"] = "scheduled"
-                c["kind_badge"] = "定时任务"
-                if auto.get("name"):
-                    c["project"] = auto["name"]
-            seen_codex.add(cid)
-            sessions.append(c)
-        for fc in codex_threads(30, managed=True, include_pings=include_pings):
-            if fc["id"] not in seen_codex:
-                seen_codex.add(fc["id"])
-                sessions.append(fc)
-    except Exception as exc:
-        errors["codex"] = str(exc)
+    if "codex" in allowed:
+        try:
+            codex_project_map = load_codex_project_map()
+            codex_active_autos = load_codex_active_automations()
+            codex_items = codex_threads(max(limit_per_engine, 100))
+            seen_codex: set[str] = set()
+            for c in codex_items:
+                cid = c["id"]
+                if _is_healthcheck_ping(c.get("title") or "", c.get("preview") or ""):
+                    c["is_micro_ping"] = True
+                    if not include_pings:
+                        continue
+                c_projs = codex_project_map.get(cid, [])
+                if c_projs:
+                    c["codex_projects"] = c_projs
+                    if not c.get("project"):
+                        c["project"] = c_projs[0]
+                auto = codex_active_autos.get(cid)
+                if auto:
+                    c["is_scheduled"] = True
+                    c["session_kind"] = "scheduled"
+                    c["kind_badge"] = "定时任务"
+                    if auto.get("name"):
+                        c["project"] = auto["name"]
+                seen_codex.add(cid)
+                sessions.append(c)
+            for fc in codex_threads(30, managed=True, include_pings=include_pings):
+                if fc["id"] not in seen_codex:
+                    seen_codex.add(fc["id"])
+                    sessions.append(fc)
+        except Exception as exc:
+            errors["codex"] = str(exc)
 
     # 3. Kimi Code & DeepSeek Harness (excluding ACP probe stubs & healthcheck pings)
     for eng in ("kimi", "deepseek"):
+        if eng not in allowed:
+            continue
         try:
             items = ar.list_sessions_for_engine(eng, query="", limit=limit_per_engine, include_extra=False)
             for item in items:
@@ -422,6 +434,8 @@ def fetch_all_sessions(limit_per_engine: int = 60, include_pings: bool = False) 
         except Exception as exc:
             errors[eng] = str(exc)
 
+    if state["revision"] >= 0:
+        sessions = [s for s in sessions if first_run.permitted(sys.modules[__name__], state, own, s)]
     return sessions, errors
 
 
@@ -550,7 +564,7 @@ def scan_projects(conn: sqlite3.Connection, apply_changes: bool = True) -> dict:
     covered_cwds = [c.rstrip("/") for proj in existing for c in proj["cwds"] if c.strip()]
     used_ids = {p["id"] for p in existing}
 
-    sessions, _ = fetch_all_sessions(limit_per_engine=60)
+    sessions, _ = fetch_all_sessions(limit_per_engine=60, conn=conn)
     dir_counts: dict[str, int] = {}
     for sess in sessions:
         for cwd in normalize_session_cwds(sess):
@@ -701,7 +715,8 @@ def enrich_sessions(
     overrides: dict[str, dict],
 ) -> list[dict]:
     active_jobs = conn.execute(
-        "SELECT id, task_id, engine, session_id, resolved_session_id, status, started_at, created_at, prompt FROM jobs WHERE status IN ('queued', 'running') "
+        "SELECT id, task_id, engine, session_id, resolved_session_id, status, started_at, created_at, prompt, "
+        "CASE WHEN json_valid(native_json) AND json_extract(native_json,'$.phase')='active' THEN 'external' ELSE stop_state END AS stop_state FROM jobs WHERE status IN ('queued', 'running') "
         "AND NOT EXISTS(SELECT 1 FROM poly_leads p WHERE p.job=jobs.id AND p.phase!='summary')"
     ).fetchall()
     # Only conflict recovery needs to distinguish an unstarted reply. Do not
@@ -1056,7 +1071,7 @@ def ui_session(source: dict) -> dict:
         item.pop("original_title", None)
     if item.get("active_job"):
         job = item["active_job"]
-        item["active_job"] = {k: job[k] for k in ("id", "status", "engine", "started_at", "created_at") if k in job}
+        item["active_job"] = {k: job[k] for k in ("id", "status", "engine", "started_at", "created_at", "stop_state") if k in job}
     return item
 
 
@@ -1066,7 +1081,7 @@ def sidebar_sessions(conn,include_pings):
     projects = load_projects(conn, include_hidden=False)
     overrides = load_overrides(conn)
     raw_sessions, engine_errors = fetch_all_sessions(
-        limit_per_engine=SESSION_WINDOW, include_pings=include_pings
+        limit_per_engine=SESSION_WINDOW, include_pings=include_pings, conn=conn
     )
     # Capture unresolved jobs before reading the native links. If a process
     # finishes between these reads, either representation can group the row.
@@ -1096,7 +1111,8 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
     # A sidebar poll only needs status and identity. Do not load a hundred
     # job bodies from SQLite just to discard them after serialization.
     columns = ("j.id,j.project_id,j.task_id,j.engine,j.session_id,j.resolved_session_id,"
-               "j.status,j.started_at,j.created_at") if compact else "j.*"
+               "j.status,j.started_at,j.created_at,CASE WHEN j.status='running' AND json_valid(j.native_json) AND "
+               "json_extract(j.native_json,'$.phase')='active' THEN 'external' ELSE j.stop_state END AS stop_state") if compact else "j.*"
     rows = conn.execute(f"""SELECT {columns} FROM jobs j
                        WHERE j.step_index<0 OR EXISTS (SELECT 1 FROM tasks t WHERE t.job_id=j.id)
                        ORDER BY (j.status IN ('queued','running')) DESC,j.created_at DESC,j.rowid DESC LIMIT 100""")
@@ -1209,15 +1225,19 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
     running_sessions = sum(s["live_state"] == "running" for s in all_sessions)
     active_sessions = sum(1 for s in all_sessions if s.get("is_active"))
     active_jobs = sum(1 for j in all_jobs if j["status"] in ("queued", "running"))
+    engines = probe_engines()
 
     return {
-        "engines": probe_engines(),
+        "engines": engines,
         "engine_errors": engine_errors,
+        "setup": first_run.summary(conn),
         "projects": projects,
         "unassigned_stats": direct_stats.get("unassigned", {"sessions": 0, "active": 0, "running": 0, "tasks_open": 0}),
         "sessions": sessions,
         "library_hidden":sorted(session_library.hidden(conn)),
-        "turns_version":1, "harness_projects_version":1, "mention_routing":1, "pending_inputs":live_input.pending(conn),
+        "turns_version":1, "harness_projects_version":1, "mention_routing":1, "interaction_version":1,"pending_inputs":live_input.pending(conn),
+        "agy_access":(agy_policy.describe(conn,projects,sessions) if first_run.summary(conn)["revision"] and engines.get("agy",{}).get("available")
+                      else {"reason":"未检测到 Antigravity 命令行","workspaces":{}}),
         "native_expanded":[r[0] for r in conn.execute(
             "SELECT substr(key,5) FROM meta WHERE key GLOB 'nav:@native*' AND value='1'")],
         "matched_projects":matched_projects,
@@ -1322,7 +1342,7 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
     # Keep exact prompts for in-flight replies, retries and writer conflicts.
     # The reader displays native history. Only a direct job open needs output.
     fields = ("""id,task_id,project_id,engine,session_id,resolved_session_id,cwd,model,reasoning_effort,
-                 status,log_path,error,created_at,started_at,finished_at,extra_dirs_json,step_index,native_json,
+                 status,log_path,error,created_at,started_at,finished_at,extra_dirs_json,step_index,native_json,stop_state,
                  CASE WHEN status IN ('queued','running','failed') THEN prompt ELSE '' END AS prompt,
                  CASE WHEN engine='codex' AND status='failed' THEN output!='' ELSE 0 END AS output""" if compact else "*")
     jobs = [
@@ -1387,7 +1407,7 @@ def session_routes(conn,engine,sid,related):
         return snapshot()
 
 
-def cmd_upsert_project(conn: sqlite3.Connection, payload: dict) -> dict:
+def cmd_upsert_project(conn: sqlite3.Connection, payload: dict, *, commit=True) -> dict:
     name = (payload.get("name") or "").strip()
     if not name:
         return {"ok": False, "error": "项目名称不能为空"}
@@ -1497,7 +1517,8 @@ def cmd_upsert_project(conn: sqlite3.Connection, payload: dict) -> dict:
                          ("harness-projects:"+pid,json.dumps(extra,ensure_ascii=False)))
         elif existing:
             conn.execute("DELETE FROM meta WHERE key=?",("harness-projects:"+pid,))
-    conn.commit()
+    if commit:
+        conn.commit()
     row = conn.execute(hs.PROJECT_SELECT+" WHERE p.id=?", (pid,)).fetchone()
     return {"ok": True, "project": hs.row_to_project(row)}
 
@@ -1568,6 +1589,7 @@ def spawn_job(
     continuation_mode: str = "auto",
     idempotency_key: str = "",
     poly_spec=None,
+    permission_mode: str = "",
 ) -> dict:
     eng = normalize(engine)
     if eng in ("auto", "all"):
@@ -1577,6 +1599,9 @@ def spawn_job(
     if continuation_mode not in ("auto", "reuse", "new", "fork"):
         raise ValueError("无效的会话模式，请选择继续、新建或 Fork")
 
+    live_input.validate_mode(eng,permission_mode)
+    if permission_mode and (fork_from_job or task_id or continuation_mode=="fork" or (poly_spec or {}).get("mention")):
+        raise ValueError("请在单助手对话中指定权限")
     # Callers that may retry after a lost acknowledgement can supply a stable
     # key. Reusing it returns the original durable job instead of creating a
     # second native turn. Legacy callers without a key remain unchanged.
@@ -1678,6 +1703,8 @@ def spawn_job(
             idem,
         ),
     )
+    if permission_mode:
+        conn.execute("UPDATE jobs SET permission_mode=? WHERE id=?",(permission_mode,job_id))
     if return_job_id:
         conn.execute("UPDATE jobs SET return_job_id=? WHERE id=?", (return_job_id,job_id))
     if task_id:
@@ -1738,6 +1765,21 @@ def cmd_dispatch(conn: sqlite3.Connection, data_dir: str, payload: dict) -> dict
         request=json.loads(payload["session_id"])
         if request.get("action")=="turns":
             return turns.handle(sys.modules[__name__],conn,data_dir,request)
+        if request.get("action")=="group_control":
+            import group_control
+            return group_control.handle(sys.modules[__name__],conn,data_dir,request)
+        if request.get("action") in ("open-owner","open_owner"):
+            if "sid" in request:
+                sid=request["sid"]
+                if (request.get("for_stop") is not True or "job" in request or
+                        not isinstance(sid,str) or not codex_native.UUID.fullmatch(sid)):
+                    raise ValueError("请选择当前正在执行的原生会话")
+                hs.assert_visible(conn,"codex:"+sid)
+                target=exact_session("codex",sid,conn)
+                if not target or target.get("id")!=sid or target.get("engine")!="codex":
+                    raise ValueError("原会话已变化，请刷新")
+                return codex_native.open_thread(sid)
+            return codex_native.open_owner(conn,request)
         if request.get("action")=="answer_native":return live_input.answer(conn,request)
         return dialogue.handle(sys.modules[__name__],conn,data_dir,request)
     # Keep the retained sidebar's 1.6.x dispatch schema. An empty prompt cannot
@@ -1766,6 +1808,7 @@ def cmd_dispatch(conn: sqlite3.Connection, data_dir: str, payload: dict) -> dict
         task_id=(payload.get("task_id") or "").strip(),
         return_job_id=payload.get("return_job_id",""),
         extra_dirs=payload.get("extra_dirs"),
+        permission_mode=payload.get("permission_mode",""),
         continuation_mode=payload.get("continuation_mode") or "auto",
     )
 
@@ -1827,38 +1870,15 @@ def cmd_job_status(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
 
 
 def cmd_cancel_job(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
+    import group_control
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM jobs WHERE id=?", (args.job_id,)).fetchone()
-        if not row:
-            return {"ok": False, "error": "未找到任务作业"}
-        if row["status"] not in ("queued", "running", "waiting"):
-            return {"ok": True, "job": hs.row_to_job(row), "message": "该步骤已结束，请检查最新进度"}
-        ts = hs.now_iso()
-        if row["native_json"]:
-            delivery=json.loads(row["native_json"])
-            if delivery["phase"]=="active":
-                return {"ok":True,"message":"已由原会话接收，请在 Codex 中停止。"}
-            if delivery["phase"] in ("submitting","pending","withdraw"):
-                delivery["phase"]="withdraw"
-                conn.execute("UPDATE jobs SET native_json=? WHERE id=?", (json.dumps(delivery),args.job_id))
-                return {"ok":True,"message":"正在撤回，若 Codex 已接收，请在原会话停止。"}
-        conn.execute("UPDATE jobs SET status='cancelled',error='用户手动停止',finished_at=? WHERE id=?",
-                     (ts, args.job_id))
-        if row["task_id"]:
-            conn.execute("""UPDATE tasks SET status='todo',result_summary='已停止', updated_at=?
-                            WHERE id=? AND status IN ('running','waiting') AND job_id=?""", (ts, row["task_id"], args.job_id))
-        if conn.execute("SELECT 1 FROM poly_requests WHERE lead=? AND state='executing'",(args.job_id,)).fetchone():
-            conn.rollback()
-            raise ValueError("正在核对操作结果，请稍候")
-        conn.execute("UPDATE poly_requests SET state='cancelled',result='本轮已停止' WHERE lead=? AND state='open'",(args.job_id,))
-        mentions.cancel_children(conn,args.job_id,ts)
-        turns.stopped(conn,args.job_id)
-        # Publication of child pid and cancellation share this write lock.
-        if row["pid"]:
-            hs.terminate_process_group(row["pid"])
-    updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (args.job_id,)).fetchone()
-    return {"ok": True, "job": hs.row_to_job(updated)}
+        if not conn.execute("SELECT 1 FROM jobs WHERE id=?",(args.job_id,)).fetchone():
+            return {"ok":False,"error":"未找到任务作业"}
+        response=group_control.stop_job(conn,args.job_id) or {"ok":True}
+        row=conn.execute("SELECT * FROM jobs WHERE id=?",(args.job_id,)).fetchone()
+        response.update(job=hs.row_to_job(row),stop_state=row["stop_state"])
+    return response
 
 
 def cmd_create_task(conn: sqlite3.Connection, data_dir: str, payload: dict, *, poly_spec=None) -> dict:
@@ -1993,6 +2013,20 @@ def cmd_run_task(conn: sqlite3.Connection, data_dir: str, task_id: str, cwd: str
 
 
 def exact_session(engine, sid, conn=None):
+    if conn is None:
+        return _native_session(engine, sid)
+    state = first_run.preferences(conn)
+    if state["revision"] < 0 or (engine,sid) in first_run.own_sessions(conn):
+        return _native_session(engine,sid)
+    if not any(engine in names for names in state.get("imports",{}).values()):
+        return None
+    item = _native_session(engine,sid)
+    if item and first_run.permitted(sys.modules[__name__],state,set(),item):
+        return item
+    return None
+
+
+def _native_session(engine, sid):
     if engine == "codex":
         for include_archived in (True,False):
             matches = codex_threads(1, archived=include_archived, exact=sid)
@@ -2220,7 +2254,7 @@ def build_parser() -> argparse.ArgumentParser:
     hf = sub.add_parser("handoff-task")
     hf.add_argument("--payload", required=True)
 
-    for name in ("mention-retry","mention-send","mention-settings","studio","poly-send","poly-detail","fork-codex","rework","reroute-step","workflow","workflow-template","task-detail","task-records","handoff-context","session-preference","session-library","retry-fresh"):
+    for name in ("first-run","mention-retry","mention-send","mention-settings","studio","poly-send","poly-detail","fork-codex","rework","reroute-step","workflow","workflow-template","task-detail","task-records","handoff-context","session-preference","session-library","retry-fresh"):
         sub.add_parser(name).add_argument("--payload", required=True)
     return p
 
@@ -2235,7 +2269,9 @@ def main() -> None:
             args.payload=sys.stdin.read(512001)
             if len(args.payload)>512000:
                 raise ValueError("请求过长，请精简内容")
-        if args.cmd=="mention-retry":
+        if args.cmd=="first-run":
+            res=first_run.handle(sys.modules[__name__],conn,json.loads(args.payload))
+        elif args.cmd=="mention-retry":
             res=mentions.retry(sys.modules[__name__],conn,args.data_dir,json.loads(args.payload))
         elif args.cmd in ("mention-settings","mention-send"):
             payload=json.loads(args.payload)
