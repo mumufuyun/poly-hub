@@ -36,6 +36,7 @@ for line in sys.stdin:
   assert op!="session/resume" or msg["params"]["sessionId"]==sid
   result=dict(sessionId=sid,modes=dict(currentModeId="default"),models={})
  elif op=="session/prompt":
+  with open("received","a") as received:print(msg["id"],file=received)
   Path("delivered").write_text(msg["params"]["prompt"][0]["text"])
   if Path("approval").exists():
    emit(id=900,method="session/request_permission",params=dict(sessionId=sid,
@@ -319,3 +320,131 @@ class Policy(TestCase):
             finally:
                 for item in live_input.pending(self.db):
                     live_input.answer(self.db,dict(job=item["id"],choice="no",token=item["token"]))
+
+    def cli_version(self, version, *, server=None):
+        code=SCRIPT.replace('print("1.6.1")','print("'+version+'")')
+        code=code.replace('version="1.6.1"','version="'+(server or version)+'"')
+        self.exe.write_text("#!"+sys.executable+"\n"+code)
+
+    def test_162_follow_resume_and_native_approval(self):
+        self.cli_version("1.6.2")
+        policy.remember(self.db,self.root,"follow")
+        (self.root/"approval").touch()
+        row=self.run_turn(sid=SID,answers=[True])
+        self.assertEqual(row["status"],"done",row["error"])
+        self.assertEqual(self.flags(),[["acp","--stdio",policy.SWITCH]])
+        self.assertEqual(self.cards,["Antigravity 请求执行一次操作"])
+        self.assertEqual(len((self.root/"received").read_text().splitlines()),1)
+
+    def test_new_patch_approvals_independent_of_turbo(self):
+        self.cli_version("1.6.99")
+        policy.remember(self.db,self.root,"follow")
+        (self.root/"approval").touch()
+        for sid in ("",SID):
+            row=self.run_turn(sid=sid,answers=[True])
+            self.assertEqual(row["status"],"done",row["error"])
+            self.assertEqual(self.cards,["Antigravity 请求执行一次操作"])
+        row=self.run_turn(mode="turbo",answers=[True])
+        self.assertIn("未验证",row["error"])
+        self.assertFalse(self.cards)
+        self.assertEqual(self.flags(),[["acp","--stdio"]]*2)
+
+    def test_approval_rejected_with_progress_and_no_replay(self):
+        self.cli_version("1.6.2")
+        (self.root/"approval").touch()
+        code=self.exe.read_text().replace('title="Synthetic operation"','title="Bash",kind="execute"')
+        code=code.replace('=="allow"','=="reject"')
+        code=code.replace('  if Path("approval").exists():','''  for _ in range(2):
+   emit(method="session/update",params=dict(sessionId=sid,update=dict(
+     sessionUpdate="tool_call_update",toolCallId="one",status="completed")))
+  if Path("approval").exists():''')
+        self.exe.write_text(code)
+        row=self.run_turn(mode="interactive",sid=SID,answers=[None])
+        self.assertEqual(row["status"],"failed")
+        for part in ("已拒绝","Bash","已完成 1 次","未重发"):
+            self.assertIn(part,row["error"])
+        self.assertEqual(self.flags(),[["acp","--stdio"]])
+        self.assertEqual(len((self.root/"received").read_text().splitlines()),1)
+
+    def test_unknown_server_cannot_inherit_turbo(self):
+        self.cli_version("1.6.2",server="1.6.99")
+        policy.remember(self.db,self.root,"follow")
+        row=self.run_turn(sid=SID)
+        self.assertEqual(row["status"],"failed")
+        self.assertIn("未发送",row["error"])
+        self.assertFalse((self.root/"delivered").exists())
+        self.assertEqual(len(self.flags()),1)
+
+    def test_invalid_handshake_never_silently_starts_print(self):
+        for change in (('protocolVersion=1','protocolVersion=2'),
+                       ('Antigravity ACP Server','Other server'),
+                       ('resume={}','resume=False'),
+                       ('version="1.6.1"','version=""')):
+            self.exe.write_text("#!"+sys.executable+"\n"+SCRIPT.replace(*change))
+            policy.remember(self.db,self.root,"cli")
+            row=self.run_turn(sid=SID)
+            self.assertIn("未发送",row["error"])
+            self.assertFalse((self.root/"received").exists())
+        self.assertEqual(self.flags(),[["acp","--stdio"]]*4)
+        self.assertFalse((self.root/"delivered").exists())
+
+    def test_162_real_pending_card_and_response(self):
+        self.cli_version("1.6.2")
+        (self.root/"approval").touch()
+        with mock.patch.object(worker.ar,"find_bin",return_value=str(self.exe)), \
+                concurrent.futures.ThreadPoolExecutor(1) as pool:
+            jid=self.dispatch(mode="interactive")
+            task=pool.submit(worker.run_job,self.store,jid)
+            until=time.monotonic()+6
+            try:
+                while not live_input.pending(self.db) and not task.done() and time.monotonic()<until:
+                    time.sleep(.03)
+                card,=live_input.pending(self.db)
+                self.assertEqual((card["kind"],card["scope"],card["id"]),("confirm","once",jid))
+                self.assertIn("Synthetic operation",card["detail"])
+                request=dict(job=jid,choice="yes",token=card["token"])
+                live_input.answer(self.db,request)
+                self.assertEqual(task.result(8),0)
+                with self.assertRaises(ValueError):live_input.answer(self.db,request)
+            finally:
+                for card in live_input.pending(self.db):
+                    live_input.answer(self.db,dict(job=jid,choice="no",token=card["token"]))
+            self.assertEqual(self.flags(),[["acp","--stdio"]])
+
+    def test_background_denial_is_scoped_to_matching_turn(self):
+        review=worker.agy_review
+        rows=[dict(type="USER_INPUT",content="<USER_REQUEST>\nedit\n</USER_REQUEST>",
+                   created_at="2026-01-01T00:00:00Z"),
+              dict(type="PLANNER_RESPONSE",tool_calls=[dict(name="edit_file")]),
+              dict(type="GENERIC",status="DONE",content="Applied 2 edits (2 replacements) in private_file"),
+              dict(type="PLANNER_RESPONSE",tool_calls=[dict(name="run_command",args=dict(
+                   BypassSandbox="true",CommandLine="private_cmd"))]),
+              dict(type="GENERIC",status="ERROR")]
+        with mock.patch.object(review,"events",return_value=rows):
+            progress=review.turn_progress(SID,"edit",1767225600)
+            msg=review.denial_message([dict(action="command",display_name="private")],
+                                      background=True,progress=progress)
+            for token in ("Bash","自动拒绝","本地文件编辑","沙箱外"):
+                self.assertIn(token,msg)
+            self.assertNotIn("private",msg)
+            self.assertEqual(review.turn_progress(SID,"other",1767225600),"")
+            self.assertEqual(review.turn_progress(SID,"edit",1767225610),"")
+            rows.append(dict(type="USER_INPUT"))
+            self.assertEqual(review.turn_progress(SID,"edit",1767225600),"")
+
+    def test_ui_and_dispatch_reprobe_changed_cli(self):
+        policy.remember(self.db,self.root,"follow")
+        with mock.patch.object(worker.ar,"find_bin",return_value=str(self.exe)):
+            def describe():
+                return policy.describe(self.db,[dict(cwds=[str(self.root)])],[])["reason"]
+            self.cli_version("1.6.2")
+            self.assertEqual(describe(),"")
+            self.cli_version("1.6.100")
+            self.assertIn("未验证",describe())
+            self.cli_version("1.6.2")
+            self.assertEqual(describe(),"")
+
+    def test_unverified_ordinary_resume_never_uses_background(self):
+        row=self.run_turn(sid=SID,use_cli=True,mode="interactive")
+        self.assertIn("未发送",row["error"])
+        self.assertFalse(self.flags())

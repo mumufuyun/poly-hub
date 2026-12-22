@@ -202,7 +202,9 @@ assert sys.stdin.read()==''
             session.run.side_effect=agy_acp.ConnectionError("lost connection")
             job=dict(id=self.job,cwd=self.work)
             session.sent=False
-            self.assertIsNone(agy_acp.execute(self.db,job,[],'','prompt','','',[]))
+            pre=agy_acp.execute(self.db,job,[],'','prompt','','',[])
+            self.assertFalse(pre[2][0])
+            self.assertIn("未发送",pre[2][3])
             session.sent=True
             result=agy_acp.execute(self.db,job,[],'','prompt','','',[])
             self.assertFalse(result[2][0])
@@ -215,6 +217,8 @@ assert sys.stdin.read()==''
         session.proc=mock.Mock(pid=os.getpid())
         session.denied=session.sent=False
         session.tools=set()
+        session.handoff=True
+        session.completed=set()
         session.seq=0
         sent=[]
         def write(**p):sent.append(p)

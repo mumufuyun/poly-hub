@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -23,9 +24,9 @@ import execution_control as control
 
 CANCEL_WAIT=6.0
 
-# An ACP session alone does not imply this behavior. Gate it by tested native
-# builds, then check the negotiated protocol, actual model and session identity.
-HANDOFF_VERSIONS={"1.6.1"}
+# Basic approval cards use the negotiated ACP protocol. An ACP handshake
+# does not prove support for live prompt handoff or elevated launch flags.
+HANDOFF_VERSIONS={"1.6.1","1.6.2"}
 
 
 class ConnectionError(Exception):
@@ -47,11 +48,7 @@ def compatible(cmd,sid,prompt,cwd):
         if not item or item.get("store")!="agy-cli" or item.get("busy"):return False
         roots=[Path(p.strip()).resolve() for p in item.get("workspace","").split(", ") if p.strip()]
         if Path(cwd).resolve() not in roots:return False
-    try:
-        version=subprocess.run([cmd[0],"--version"],stdin=subprocess.DEVNULL,cwd=cwd,
-            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,check=True,timeout=3).stdout.strip()
-        return version in HANDOFF_VERSIONS
-    except (OSError,subprocess.SubprocessError):return False
+    return True
 
 
 def permission_options(engine,offered):
@@ -102,6 +99,9 @@ class Session:
         self.channel=None
         self.tools=set()
         self.denied=False
+        self.handoff=False
+        self.completed=set()
+        self.denial_reason=""
         additions=[s for path in dirs for s in ("--add-dir",path)]
         argv={"agy":[cmd[0],"acp","--stdio",*additions],"kimi":[cmd[0],"acp"],
               "deepseek":[cmd[0],"--profile","acp"]}[self.engine]
@@ -157,14 +157,20 @@ class Session:
 
     def attach(self,cwd,sid,model,effort):
         meta=self.rpc("initialize",protocolVersion=1,clientCapabilities={"elicitation":{"form":{}}},
-                      clientInfo={"name":"Poly Hub","version":"2.9.0"})
+                      clientInfo={"name":"Poly Hub","version":"2.9.1"})
         info=meta.get("agentInfo",{})
-        if (meta.get("protocolVersion")!=1 or info.get("name")!="Antigravity ACP Server"
-                or info.get("version") not in HANDOFF_VERSIONS):
-            raise ConnectionError("未核实 Antigravity 连接")
+        version=info.get("version")
+        if (type(meta.get("protocolVersion")) is not int or meta["protocolVersion"]!=1
+                or info.get("name")!="Antigravity ACP Server" or not isinstance(version,str)
+                or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+",version)):
+            raise ConnectionError("未核实 Antigravity 交互协议或服务身份")
+        if self.turbo and version not in agy_policy.TURBO_VERSIONS:
+            raise ConnectionError("原生连接版本未经极速权限验证")
+        self.handoff=version in HANDOFF_VERSIONS
+        caps=meta.get("agentCapabilities",{}).get("sessionCapabilities",{})
         config=dict(cwd=str(Path(cwd).resolve()),mcpServers=[])
         if sid:
-            if "resume" not in meta.get("agentCapabilities",{}).get("sessionCapabilities",{}):
+            if not isinstance(caps.get("resume"),dict):
                 raise ConnectionError("原生连接不支持继续会话")
             config["sessionId"]=sid
         session=self.rpc("session/resume" if sid else "session/new",**config)
@@ -226,12 +232,14 @@ class Session:
         options,rules=permission_options(self.engine,p.get("options",[]))
         fields={k:tool[k] for k in ("name","title","kind","rawInput","locations","content") if tool.get(k)}
         allowed=False
+        asked=False
         choice=options.get("reject_once")
         if (p.get("sessionId")==self.sid and tool.get("toolCallId") and
                 options.get("allow_once") and fields.get("title") and not self.denied):
             if self.engine=="deepseek" and not fields.get("rawInput"):
                 raise ConnectionError("缺少本次操作的具体参数，无法确认")
             offered=[dict(ref=ref,kind=o["kind"],name=o["name"]) for ref,o in rules.items()]
+            asked=True
             decision=live_input.ask(self.db,self.jid,self.label+" 请求执行一次操作",
                 json.dumps(fields,ensure_ascii=False,indent=2),scope="once",rules=offered)
             if decision is True:
@@ -241,7 +249,15 @@ class Session:
                 option=rules[decision]
                 allowed=option["kind"]=="allow_always"
                 choice=option["optionId"]
-        if not allowed:self.denied=True
+        if not allowed and not self.denied:
+            self.denied=True
+            if self.engine=="agy":
+                action={"execute":"命令执行","edit":"文件修改","read":"文件读取",
+                        "delete":"文件删除","fetch":"网络访问"}.get(str(tool.get("kind")),"工具调用")
+                if str(tool.get("title","")).lower() in ("bash","run_command"):
+                    action="命令执行（Bash）"
+                self.denial_reason=("已拒绝"+action if asked else
+                    action+"缺少可核验的单次授权信息，未自动批准")
         answer={"outcome":"selected","optionId":choice} if choice else {"outcome":"cancelled"}
         live_input.check_stop(self.db,self.jid)
         self.write(id=msg["id"],result={"outcome":answer})
@@ -317,7 +333,8 @@ class Session:
             if not msg:
                 # Drain all preceding completion and permission notifications
                 # before admitting input. No second process and no idle prompt.
-                if self.engine=="agy" and self.tools and not self.denied and not pending and not self.stopping:
+                if (self.engine=="agy" and self.handoff and self.tools and not self.denied
+                        and not pending and not self.stopping):
                     if not self.channel:
                         self.channel=steer.Channel(self.db,self.jid,"agy",self.sid,"acp-"+uuid.uuid4().hex)
                     more=self.channel.claim()
@@ -335,6 +352,8 @@ class Session:
                     key=data.get("toolCallId")
                     if kind=="tool_call":output.clear()
                     if key:
+                        if self.engine=="agy" and data.get("status")=="completed":
+                            self.completed.add(key)
                         if data.get("status") in ("completed","failed","cancelled"):self.active_calls.pop(key,None)
                         else:self.active_calls[key]={**self.active_calls.get(key,{}),**data}
                     if key and data.get("status")=="in_progress":
@@ -358,7 +377,8 @@ class Session:
                 if "error" not in msg and result.get("stopReason")=="end_turn" and not pending:
                     self.terminal=True
                     if stopped_prompt:raise control.Interrupted(self.label+" 已停止本轮")
-                if self.denied:raise ConnectionError("已拒绝原生操作，请核对已完成部分")
+                if self.denied:
+                    raise ConnectionError(getattr(self,"denial_reason","") or "已拒绝原生操作，请核对已完成部分")
                 if "error" in msg or result.get("stopReason")!="end_turn":
                     raise ConnectionError((msg.get("error") or {}).get("message") or self.label+" 未完成本轮操作")
                 if not pending:return "".join(output).strip()
@@ -381,7 +401,13 @@ def execute(db,job,cmd,sid,prompt,model,effort,dirs,*,turbo=False):
     """Return None only if no prompt has been submitted. Never replay an ACP call."""
     cwd=job["cwd"]
     live_input.check_stop(db,job["id"])
-    if not compatible(cmd,sid,prompt,cwd) or (effort and not model):return None
+    if not compatible(cmd,sid,prompt,cwd) or (effort and not model):
+        # An ordinary CLI continuation must never silently switch transports
+        # when the session is busy, unverifiable or in another workspace.
+        if (sid and cmd and Path(cmd[0]).name=="agy" and cmd[1:2]==["-p"]
+                and not prompt.lstrip().startswith("/")):
+            return "",1,(False,sid,"","无法确认 Antigravity 原会话可交互续接，本轮未发送。请核对工作目录、模型和会话占用情况。")
+        return None
     session=None
     try:
         session=Session(db,job["id"],cmd,cwd,dirs,turbo=turbo)
@@ -391,13 +417,12 @@ def execute(db,job,cmd,sid,prompt,model,effort,dirs,*,turbo=False):
     except (OSError,ConnectionError,ValueError,KeyError,TypeError,AttributeError) as e:
         if not session or not session.sent:
             live_input.check_stop(db,job["id"])
-            # Once negotiation starts, don't bypass a session-mode restriction
-            # or retry an unverified identity via a privileged print command.
-            if turbo:
-                detail=str(e)[:240] if isinstance(e,ConnectionError) else "原生连接未能确认极速权限"
-                return "",1,(False,sid,"",detail+"，本轮未发送。")
-            return None
+            # Negotiation failed. A background retry cannot display approval cards.
+            detail=str(e)[:240] if isinstance(e,ConnectionError) else "Antigravity 交互连接失败"
+            return "",1,(False,sid,"",detail+"。本轮未发送，请在原助手核对连接和登录状态。")
         error=str(e)[:500] if isinstance(e,ConnectionError) else "原生连接异常"
-        return "",1,(False,session.sid,"",error+"。已请求执行，请在原会话核对，未重发。")
+        count=len(session.completed)
+        progress=f"原助手报告已完成 {count} 次工具调用。" if count else ""
+        return "",1,(False,session.sid,"",error+"。"+progress+"请在原会话核对已执行的操作，未重发。")
     finally:
         if session:session.close()

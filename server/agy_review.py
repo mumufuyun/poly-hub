@@ -1,6 +1,7 @@
 """Handle an interrupted, read-only Antigravity delegate without granting CLI permissions."""
 from __future__ import annotations
 
+from datetime import datetime
 import fnmatch
 import hashlib
 import json
@@ -66,6 +67,57 @@ def events(sid):
             path=root/"brain"/sid/".system_generated/logs/transcript.jsonl"
             return list(transcript.read_events(path,2*1024*1024))
     return []
+
+
+def denial_message(actions, *, background=False, progress=""):
+    """Only render known tool categories. Never echo raw arguments or CLI suggestions."""
+    labels={"command":"Bash 命令","mcp":"MCP 工具","read_file":"读取文件",
+            "write_file":"写入文件","edit_file":"编辑文件"}
+    kinds=[]
+    for a in actions if isinstance(actions,list) else ():
+        kind=labels.get(str(a.get("action"))) if isinstance(a,dict) else None
+        if kind and kind not in kinds:kinds.append(kind)
+    message=DENIED+("（"+"、".join(kinds)+"）" if kinds else "")+"。"
+    if background:
+        message+="后台模式无法弹出授权，已自动拒绝。"
+    return message+progress+"请先核对已完成的部分，再在原会话继续。"
+
+
+def turn_progress(sid,prompt,started):
+    """Summarize only structured outcomes tied to this exact native turn."""
+    rows=events(sid)
+    start=next((i for i in reversed(range(len(rows))) if rows[i].get("type")=="USER_INPUT"),None)
+    if start is None or not prompt.strip():return ""
+    turn=rows[start]
+    body=turn.get("content")
+    if not isinstance(body,str) or not body.startswith("<USER_REQUEST>\n"+prompt+"\n</USER_REQUEST>"):return ""
+    try:
+        stamp=datetime.fromisoformat(turn["created_at"].replace("Z","+00:00"))
+        if stamp.tzinfo is None or stamp.timestamp()<started-1:return ""
+    except (AttributeError,KeyError,TypeError,ValueError,OverflowError,OSError):
+        return ""
+    edits=0
+    outside=False
+    editing=False
+    for row in rows[start+1:]:
+        if row.get("type")=="PLANNER_RESPONSE":
+            calls=row.get("tool_calls")
+            editing=isinstance(calls,list) and any(isinstance(c,dict) and c.get("name")=="edit_file" for c in calls)
+        if not editing or row.get("type")!="GENERIC":continue
+        text=row.get("content")
+        if not isinstance(text,str):continue
+        if row.get("status")=="DONE" and re.search(
+                r"(?:^|\n)Applied [1-9]\d* edits? \([^)]+\) in ",text[:300]) and "Command output:" not in text:
+            edits+=1
+    if len(rows)>=start+3 and rows[-1].get("status")=="ERROR":
+        calls=rows[-2].get("tool_calls")
+        if (isinstance(calls,list) and len(calls)==1 and isinstance(calls[0],dict)
+                and calls[0].get("name")=="run_command"):
+            args=calls[0].get("args")
+            if isinstance(args,dict) and args.get("BypassSandbox") in ("true",True):
+                outside=True
+    return (("本轮已有 "+str(edits)+" 次本地文件编辑回执。") if edits else "")+(
+            "最后一次请求是沙箱外执行命令。" if outside else "")
 
 
 def interrupted(job,sid):

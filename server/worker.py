@@ -310,7 +310,7 @@ def parse_engine_output(
         resolved_sid=obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id") or resolved_sid
         if not isinstance(resolved_sid,str):return False,session_id,"","Antigravity 会话标识无效"
         if obj.get("denied_actions"):
-            ok,err_text=False,agy_review.DENIED+"，请核对权限后重试"
+            ok,err_text=False,agy_review.denial_message(obj["denied_actions"])
         elif obj.get("status") in ("ERROR","FAILED","CANCELLED","CANCELED","TIMEOUT") or obj.get("error"):
             ok,err_text=False,str(obj.get("error") or "Antigravity 未正常完成")
         parsed=obj.get("response") or obj.get("result") or obj.get("text") or obj.get("output") or ""
@@ -765,9 +765,18 @@ def run_one(data_dir: str, job_id: str):
 
                     if stream:return "",rc,stream.result(rc)
                     raw_out = "".join(chunks)
-                    return raw_out,rc,parse_engine_output(
+                    parsed=parse_engine_output(
                         engine, raw_out, effective_sid, rc, last_msg_file, cwd, started_epoch
                     )
+                    if engine=="agy" and parsed[3].startswith(agy_review.DENIED):
+                        ok,sid,answer,_=parsed
+                        actions=agy_review.envelope(raw_out).get("denied_actions")
+                        progress=""
+                        if sid and (not effective_sid or effective_sid==sid) and cmd[1:2]==["-p"]:
+                            progress=agy_review.turn_progress(sid,cmd[2],started_epoch)
+                        parsed=(ok,sid,answer,agy_review.denial_message(actions,
+                                background=agy_review.headless(log_file),progress=progress))
+                    return raw_out,rc,parsed
 
                 check_turbo=None
                 if engine=="agy" and agy_mode=="execute":

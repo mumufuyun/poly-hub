@@ -34,7 +34,7 @@ try{
   const a=await connect(resolve(base,config.command),config.args,resolve(base,config.cwd),installed?{}:{AGENT_HUB_DATA_DIR:dir});
   const b=await connect(process.execPath,[join(ant,"server/index.mjs"),"--data-dir="+dir],ant);
   const expected=await readFile(join(ant,"ui/dist/app.html"),"utf8");
-const appUri=`ui://agent-hub/app-2.9.0-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.9.1-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
   for(const c of clients){
     const api=await c.listTools();
     assert.deepEqual(api.tools.find(t=>t.name==="app_session_library")?._meta.ui.visibility,["app"]);

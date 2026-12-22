@@ -5,6 +5,7 @@ may skip prompts. A request that still reaches ACP always needs its own reply.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from urllib.parse import unquote, urlparse
 
 import live_input
 
+TURBO_VERSIONS = {"1.6.1", "1.6.2"}
 TURBO = "AGENT_PERMISSION_PRESET_TURBO"
 SWITCH = "--dangerously-skip-permissions"
 FOLLOW = "跟随桌面极速"
@@ -164,6 +166,13 @@ def remember(db, cwd, choice):
         db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (key(cwd), choice))
 
 
+@functools.lru_cache(maxsize=4)
+def _display_version(binary, identity):
+    # Cache only a UI hint, invalidated on executable changes. Dispatch never
+    # consults this cache to authorize a launch.
+    return supported(binary)
+
+
 def describe(db, projects, sessions):
     """Hints only. Workers resolve policy again after the queue drains."""
     native = Native()
@@ -181,7 +190,18 @@ def describe(db, projects, sessions):
                     workspaces[path] = dict(reason=reason, choice=choice)
             except (OSError, ValueError, RuntimeError):
                 workspaces[path] = dict(reason=UNKNOWN)
-    return dict(reason=native.reason, workspaces=workspaces)
+    reason = native.reason
+    if not reason:
+        from hub_store import ar
+        try:
+            exe = ar.find_bin("agy", ar.AGY_BIN_CANDIDATES)
+            if exe:
+                st = Path(exe).stat()
+                if not _display_version(exe, (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size)):
+                    reason = "当前 Antigravity 版本未验证极速权限"
+        except (OSError, ValueError):
+            reason = UNKNOWN
+    return dict(reason=reason, workspaces=workspaces)
 
 
 def ordinary(*, access, role, step, protected, workspace, agy_mode):
@@ -302,6 +322,8 @@ def resolve(db, job, cmd, cwd, sid, extra_dirs, ar, eligible, log):
         if key(cwd) != identity or (mode != "turbo" and preference(db, cwd) != "follow"):
             raise ValueError("工作区或授权已变化，未发送")
         reason = conflict(actual_cmd, cwd, actual_sid, extra_dirs, Native(), ar)
+        if not reason and not supported(actual_cmd[0]):
+            reason = "当前 Antigravity 版本未验证极速权限"
         if reason:
             raise ValueError(reason + "，极速授权已失效，未发送")
     return recheck
@@ -309,13 +331,12 @@ def resolve(db, job, cmd, cwd, sid, extra_dirs, ar, eligible, log):
 
 def supported(binary):
     import subprocess
-    from agy_acp import HANDOFF_VERSIONS
     try:
         exe = Path(binary)
         if not exe.is_absolute() or exe.name != "agy" or exe.stat().st_mode & 0o022:
             return False
         v = subprocess.run([str(exe), "--version"], cwd=Path.home(), stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, check=True, timeout=3)
-        return v.stdout.strip() in HANDOFF_VERSIONS
+        return v.stdout.strip() in TURBO_VERSIONS
     except (OSError, subprocess.SubprocessError):
         return False

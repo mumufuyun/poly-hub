@@ -16,7 +16,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const SERVER_JS = path.join(PLUGIN_ROOT, "server", "index.mjs");
 const BRIDGE_PY = path.join(PLUGIN_ROOT, "server", "bridge.py");
 const APP_HTML = path.join(PLUGIN_ROOT, "ui", "dist", "app.html");
-const appUri=`ui://agent-hub/app-2.9.0-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.9.1-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
 async function runBridge(dataDir, subcmd, args = []) {
   const { stdout } = await execFileAsync(
     "python3",

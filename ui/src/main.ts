@@ -75,7 +75,7 @@ type Snapshot = {
   lastLaunch:string;drafts:Map<string,Draft>;conversation?:Conversation;
   data:Dashboard;choices:Map<string,Choice>;native?:NativeSnapshot;
 };
-const version="2.9.0";
+const version="2.9.1";
 start(version,()=>new App({ name:"Poly Hub",version },{}),mount);
 
 function mount(app:App,restore?:Snapshot){

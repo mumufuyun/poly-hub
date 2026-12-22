@@ -2,19 +2,21 @@
 
 在同一个对话框里管理本机的 **Codex、Antigravity、Kimi Code 和 DeepSeek Harness** 会话。可以让另一位助手接着做，也可以用 `@` 请几位助手分工，把结果汇总回原会话。
 
-[English](README.en.md) · [安装](#安装) · [数据与权限](#数据与权限) · [开发与测试](CONTRIBUTING.md) · [2.9.0 试用版](https://github.com/mumufuyun/poly-hub/releases/tag/v2.9.0-rc.1) · [离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/Poly-Hub-Preview-2.9.0.zip) · [MIT](LICENSE)
+[English](README.en.md) · [安装](#安装) · [数据与权限](#数据与权限) · [开发与测试](CONTRIBUTING.md) · [2.9.1 试用版](https://github.com/mumufuyun/poly-hub/releases/tag/v2.9.1-rc.1) · [离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.1-rc.1/Poly-Hub-Preview-2.9.1.zip) · [MIT](LICENSE)
 
 ![Poly Hub 的示例会话。左侧是项目和四种助手的会话，输入框中点名了两位助手](docs/workspace.png)
 
-## 试用 2.9.0
+## 试用 2.9.1
+
+**Antigravity 授权修复**　兼容 CLI 1.6.2。需要逐次确认时，在权限菜单选「按需批准」。普通交互会核对协议和会话，握手失败时停止发送。极速仍需已验证的版本及明确授权。上次任务如果中途失败，请先查看已执行的步骤，升级不会自动重跑。
 
 | 入口 | 如何开始 | 需要准备 |
 | --- | --- | --- |
-| [离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/Poly-Hub-Preview-2.9.0.zip) | 解压后用浏览器打开 `Poly-Hub-Preview.html`，体验选择助手和导入示例项目 | 无需安装或登录，只使用模拟数据 |
-| [Mac 客户端](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/Poly-Hub-2.9.0-macOS.zip) | 解压后打开 `Poly Hub.app`，支持 Apple 芯片和 Intel | macOS 14+、Node.js 22+、Python 3.9+ |
-| [玻尔·科学空间插件](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.0-rc.1/local-poly-hub-2.9.0.tgz) | Mac 桌面端打开「智能体广场 → 插件 → 添加插件 → 安装本地插件」，选择下载的 TGZ 并启用 | Python 3.9+，以及宿主提供的可用 brain-node 或 Node.js 22+ |
+| [离线预览](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.1-rc.1/Poly-Hub-Preview-2.9.1.zip) | 解压后用浏览器打开 `Poly-Hub-Preview.html`，体验选择助手和导入示例项目 | 无需安装或登录，只使用模拟数据 |
+| [Mac 客户端](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.1-rc.1/Poly-Hub-2.9.1-macOS.zip) | 解压后打开 `Poly Hub.app`，支持 Apple 芯片和 Intel | macOS 14+、Node.js 22+、Python 3.9+ |
+| [玻尔·科学空间插件](https://github.com/mumufuyun/poly-hub/releases/download/v2.9.1-rc.1/local-poly-hub-2.9.1.tgz) | Mac 桌面端打开「智能体广场 → 插件 → 添加插件 → 安装本地插件」，选择下载的 TGZ 并启用 | Python 3.9+，以及宿主提供的可用 brain-node 或 Node.js 22+ |
 
-[预发布版 v2.9.0-rc.1](https://github.com/mumufuyun/poly-hub/releases/tag/v2.9.0-rc.1) 内的应用和插件显示为 2.9.0。Mac 应用仅有临时签名，未通过 Apple 公证，系统可能阻止启动。两个安装包都自带 Poly Hub 本地服务。科学空间提供工作台入口。升级前先保存草稿，等待任务结束，退出旧版并[备份本地数据](docs/install.md#本地数据)。避免两个版本同时操作同一数据库。
+[预发布版 v2.9.1-rc.1](https://github.com/mumufuyun/poly-hub/releases/tag/v2.9.1-rc.1) 内的应用和插件显示为 2.9.1。Mac 应用仅有临时签名，未通过 Apple 公证，系统可能阻止启动。两个安装包都自带 Poly Hub 本地服务。科学空间提供工作台入口。升级前先保存草稿，等待任务结束，退出旧版并[备份本地数据](docs/install.md#本地数据)。避免两个版本同时操作同一数据库。
 
 **首次使用**　先在本机安装并登录至少一个助手。勾选助手，点「查找项目」后才会读取所选助手的近期会话索引。确认需要关联的目录，或选「从空白开始」跳过导入。以后可在「设置 → 助手与项目」追加。老用户保留原有项目和分类。
 
