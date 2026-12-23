@@ -157,7 +157,7 @@ class Session:
 
     def attach(self,cwd,sid,model,effort):
         meta=self.rpc("initialize",protocolVersion=1,clientCapabilities={"elicitation":{"form":{}}},
-                      clientInfo={"name":"Poly Hub","version":"2.9.1"})
+                      clientInfo={"name":"Poly Hub","version":"2.10.0"})
         info=meta.get("agentInfo",{})
         version=info.get("version")
         if (type(meta.get("protocolVersion")) is not int or meta["protocolVersion"]!=1

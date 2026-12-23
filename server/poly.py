@@ -641,7 +641,7 @@ def create(api,db,directory,p):
               source=dict(project_id=pid,title=text.strip().splitlines()[0][:60]))
     response=api.spawn_job(db,directory,engine=engine,project_id=pid,prompt=text,cwd=p.get("cwd",""),
         extra_dirs=p.get("extra_dirs"),model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
-        continuation_mode="new",poly_spec=spec,permission_mode=p.get("permission_mode",""))
+        continuation_mode="new",poly_spec=spec,skills=p.get("skills"),permission_mode=p.get("permission_mode",""))
     if response.get("job"):response.update(root=key,room=meta(db,room(db,key)))
     return response
 
@@ -698,4 +698,5 @@ def send(api,db,directory,p):
     extra=inherited_dirs(db,root,pid,cwd,sid,engine) if p.get("include",True) or sid else []
     return api.spawn_job(db,directory,engine=engine,session_id=sid,cwd=cwd,project_id=pid,prompt=text,extra_dirs=extra,
                          model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
+                         skills=None if spec.get("mention") else p.get("skills"),
                          continuation_mode=mode,poly_spec=spec,permission_mode=p.get("permission_mode",""))

@@ -19,7 +19,7 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-import first_run
+import first_run, skill_catalog
 import studio, mentions, session_library, inflight
 import runtime_options as options
 import workflow
@@ -1343,7 +1343,7 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
     # The reader displays native history. Only a direct job open needs output.
     fields = ("""id,task_id,project_id,engine,session_id,resolved_session_id,cwd,model,reasoning_effort,
                  status,log_path,error,created_at,started_at,finished_at,extra_dirs_json,step_index,native_json,stop_state,
-                 CASE WHEN status IN ('queued','running','failed') THEN prompt ELSE '' END AS prompt,
+                 skill_json,CASE WHEN status IN ('queued','running','failed') THEN prompt ELSE '' END AS prompt,
                  CASE WHEN engine='codex' AND status='failed' THEN output!='' ELSE 0 END AS output""" if compact else "*")
     jobs = [
         hs.row_to_job(r)
@@ -1589,6 +1589,7 @@ def spawn_job(
     continuation_mode: str = "auto",
     idempotency_key: str = "",
     poly_spec=None,
+    skills=None,
     permission_mode: str = "",
 ) -> dict:
     eng = normalize(engine)
@@ -1634,6 +1635,11 @@ def spawn_job(
             hs.DEFAULT_CWD.mkdir(parents=True, exist_ok=True, mode=0o700)
         paths = options.folders([primary or str(hs.DEFAULT_CWD)])
     resolved_cwd, *additional = paths
+    picks=skill_catalog.validate(skills,eng,prompt)
+    if picks:
+        skill_catalog.verify(picks.values(),resolved_cwd)
+    elif (poly_spec or {}).get("mention") and not poly_spec.get("retry_graph"):
+        skill_catalog.verify([s["skill"] for s in poly_spec["mention"] if "skill" in s],resolved_cwd)
 
     hs.reconcile_stale_jobs(conn)
     # Coordination uses an independent planner. The original native thread
@@ -1703,6 +1709,8 @@ def spawn_job(
             idem,
         ),
     )
+    if picks:
+        conn.execute("UPDATE jobs SET skill_json=? WHERE id=?",(json.dumps(picks[0]),job_id))
     if permission_mode:
         conn.execute("UPDATE jobs SET permission_mode=? WHERE id=?",(permission_mode,job_id))
     if return_job_id:
@@ -1806,7 +1814,7 @@ def cmd_dispatch(conn: sqlite3.Connection, data_dir: str, payload: dict) -> dict
         model=(payload.get("model") or "").strip(),
         reasoning_effort=(payload.get("reasoning_effort") or "").strip(),
         task_id=(payload.get("task_id") or "").strip(),
-        return_job_id=payload.get("return_job_id",""),
+        skills=payload.get("skills"),return_job_id=payload.get("return_job_id",""),
         extra_dirs=payload.get("extra_dirs"),
         permission_mode=payload.get("permission_mode",""),
         continuation_mode=payload.get("continuation_mode") or "auto",
@@ -1845,6 +1853,7 @@ def cmd_fork_codex(conn,data_dir,job_id):
         raise ValueError("只能在最近一次因占用而未执行的 Codex 派发上创建一次分支")
     return spawn_job(conn,data_dir,engine="codex",prompt=job["prompt"],project_id=job["project_id"],
                      cwd=job["cwd"],extra_dirs=job["extra_dirs"],model=job["model"],
+                     skills=[json.loads(row["skill_json"])] if row["skill_json"] else None,
                      reasoning_effort=job["reasoning_effort"],fork_from_job=job_id)
 
 
@@ -2254,7 +2263,7 @@ def build_parser() -> argparse.ArgumentParser:
     hf = sub.add_parser("handoff-task")
     hf.add_argument("--payload", required=True)
 
-    for name in ("first-run","mention-retry","mention-send","mention-settings","studio","poly-send","poly-detail","fork-codex","rework","reroute-step","workflow","workflow-template","task-detail","task-records","handoff-context","session-preference","session-library","retry-fresh"):
+    for name in ("list-skills","first-run","mention-retry","mention-send","mention-settings","studio","poly-send","poly-detail","fork-codex","rework","reroute-step","workflow","workflow-template","task-detail","task-records","handoff-context","session-preference","session-library","retry-fresh"):
         sub.add_parser(name).add_argument("--payload", required=True)
     return p
 
@@ -2263,13 +2272,16 @@ def main() -> None:
     os.umask(0o077)
     parser = build_parser()
     args = parser.parse_args()
-    conn = hs.open_db(args.data_dir)
+    conn = None if args.cmd=="list-skills" else hs.open_db(args.data_dir)
     try:
         if getattr(args,"payload",None)=="-":
             args.payload=sys.stdin.read(512001)
             if len(args.payload)>512000:
                 raise ValueError("请求过长，请精简内容")
-        if args.cmd=="first-run":
+        if args.cmd=="list-skills":
+            payload=json.loads(args.payload)
+            res=skill_catalog.catalog(payload["engine"],payload.get("cwd",""))
+        elif args.cmd=="first-run":
             res=first_run.handle(sys.modules[__name__],conn,json.loads(args.payload))
         elif args.cmd=="mention-retry":
             res=mentions.retry(sys.modules[__name__],conn,args.data_dir,json.loads(args.payload))
@@ -2355,7 +2367,7 @@ def main() -> None:
     except (ValueError, sqlite3.Error, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
     finally:
-        conn.close()
+        if conn is not None:conn.close()
 
 
 if __name__ == "__main__":

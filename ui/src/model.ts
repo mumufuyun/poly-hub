@@ -151,6 +151,7 @@ export const jobStates = {
 };
 export type ForkLink = { fork_job_id?:string; fork_status?:keyof typeof jobStates };
 export interface JobSummary extends Execution, ForkLink {
+  skill?:import("./skills").PickedSkill;
   stop_state?:import("./execution").StopState;
   coordinating?:boolean;
   relay_mode?:"call"|"handoff"|"";

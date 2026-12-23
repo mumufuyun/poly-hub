@@ -37,7 +37,7 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
     var attempt=0, ticket=0, sequence=0
     let delays:[Double]=[0.5,2,6]
     let readOnly:Set<String>=["app_get_dashboard","app_poly_detail","app_get_session_detail","app_task_detail","app_workflow_template","app_task_records","app_job_status",
-        "app_handoff_context","app_list_models","app_pick_folders"]
+        "app_handoff_context","app_list_models","app_list_skills","app_pick_folders"]
     static func launch(_ args:[String])->[String:String] {
         var result=[String:String]()
         for arg in args where arg.hasPrefix("--hub-"){

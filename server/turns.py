@@ -9,7 +9,7 @@ import contextlib,fcntl,hashlib,json,os,subprocess,sys,time,uuid
 from pathlib import Path
 
 import hub_store as hs
-import poly,mentions,live_input,steer
+import poly,mentions,live_input,steer,skill_catalog,mention_routes
 
 ACTIVE=("queued","running","waiting")
 OPEN=("queued","sending","paused","failed","steering","unknown")
@@ -92,6 +92,9 @@ def validate_prompt(method,p):
     if method=="app_mention_send" and (mentions.names(prompt)!=p.get('invited') or
             not 1<=len(p.get("invited") or [])<=8):
         raise ValueError("编辑后如需更换 @ 助手，请先撤回再重新发送")
+    skill_catalog.validate(p.get("skills"),p["engine"],prompt,
+                           p.get("invited") if method=="app_mention_send" else None,
+                           mentions.MARKS,mention_routes.TAG)
     return prompt
 
 def packet(p):
@@ -101,7 +104,7 @@ def packet(p):
 def check_args(method,args):
     if method not in METHODS or not isinstance(args,dict):
         raise ValueError("未知的会话操作")
-    common={"permission_mode","engine","project_id","prompt","model","reasoning_effort"}
+    common={"skills","permission_mode","engine","project_id","prompt","model","reasoning_effort"}
     shared={"root","target","version","include","kind","continuation_mode","reply_to","anchor_seq"}
     extra={"app_dispatch":{"session_id","cwd","extra_dirs","return_job_id","task_id"},
            "app_poly_send":shared,
@@ -255,7 +258,7 @@ def deliver(api,db,directory,item):
             result=api.spawn_job(db,directory,engine=r["engine"],session_id=sid,
                 prompt=p["prompt"],cwd=p.get("cwd",""),extra_dirs=p.get("extra_dirs"),
                 model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
-                permission_mode=p.get("permission_mode",""),return_job_id=p.get("return_job_id",""),project_id=p["project_id"],idempotency_key=idem)
+                skills=p.get("skills"),permission_mode=p.get("permission_mode",""),return_job_id=p.get("return_job_id",""),project_id=p["project_id"],idempotency_key=idem)
         else:
             room=poly.room(db,r["root"])
             if not room or room["project"]!=p["project_id"]:raise ValueError("所属项目已变化")
@@ -363,7 +366,7 @@ def now_eligible(db,r,pin):
     """Check the exact queue-to-worker association again under the send lock."""
     if not pin["turn_id"] or not pin["sid"] or r["status"]!="queued" or r["after_job"]:return False
     args=json.loads(r["payload"])
-    if (r["method"] not in ("app_poly_send","app_dispatch") or args.get("reply_to") or
+    if (args.get("skills") or r["method"] not in ("app_poly_send","app_dispatch") or args.get("reply_to") or
             args.get("kind")=="call" or args.get("return_job_id") or
             args.get("continuation_mode","auto") not in ("auto","reuse") or
             len(args["prompt"])>24000 or

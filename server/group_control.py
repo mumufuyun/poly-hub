@@ -181,7 +181,7 @@ def stop_job(db, jid):
     return result
 
 
-def _archive(db, run_id, jid):
+def archive_attempt(db, run_id, jid):
     # Preserve both the original native session link and every attempt's receipt.
     # Positions -1/-2 already belong to planning and internal summaries.
     db.execute("""UPDATE studio_parts SET position=(
@@ -214,7 +214,7 @@ def _restart_parallel(db, directory, run, ids):
             hs.assert_visible(db, old["engine"]+":"+sid)
             if poly.session_busy(db, old["engine"], sid):
                 raise ValueError("该原生会话正在执行其他任务")
-        _archive(db, run["id"], jid)
+        archive_attempt(db, run["id"], jid)
         new = studio.add_job(db, directory, run, old["position"], old["role"], dict(old),
                              old["cwd"], json.loads(old["selected"]))
         db.execute("UPDATE jobs SET session_id=?,extra_dirs_json=? WHERE id=?",
@@ -276,7 +276,7 @@ def handle(api, db, directory, p):
             if retry:
                 if item["role"] != "delegate":
                     raise ValueError("只能继续已停止的执行步骤")
-                _archive(db,gid,jid)
+                archive_attempt(db,gid,jid)
                 graph = json.loads(run["context"])
                 if graph.get("search") and graph["todo"][0] == item["position"]:
                     graph.pop("search")

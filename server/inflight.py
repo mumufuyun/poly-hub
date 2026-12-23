@@ -14,7 +14,7 @@ import time
 from hub_store import ar
 from poly_context import PREFIX
 
-TAG=re.compile(r"^(?:/plan )?"+re.escape(PREFIX)+r"〔协作 ([0-9a-f]{16})〕")
+TAG=re.compile(r"^(?:(?:/skill:|[/$])[\w.-]{1,96} )?"+re.escape(PREFIX)+r"〔协作 ([0-9a-f]{16})〕")
 
 
 def token(job):

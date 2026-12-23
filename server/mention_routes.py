@@ -67,6 +67,7 @@ def seats_for_plan(data):
     out=[]
     for i,seat in enumerate(data["seats"],1):
         row=dict(id=i,agent=seat["engine"])
+        if seat.get("skill"):row["已选技能"]=seat["skill"]["name"]
         if "pin" in seat:row["指定会话"]=seat["pin"]
         if seat.get("require_reuse"):row["要求续用"]=True
         row["可选会话"]=[dict(session=n,标题=item["label"],主助手当前会话=item["lead"])
@@ -107,6 +108,9 @@ def resolve(db,lead,run,data,steps):
     order=sorted(range(1,len(steps)+1),key=lambda i:not explicit(data["seats"][i-1]))
     for i in order:
         s,seat=steps[i-1],data["seats"][i-1]
+        if s.get("resume"):
+            # Bound to the verified native ID at dispatch, never a planner-supplied ID.
+            continue
         engine=seat["engine"]
         index=seat.get("pin",s.get("session",0))
         if index and (index>len(threads) or threads[index-1]["engine"]!=engine
@@ -125,6 +129,10 @@ def resolve(db,lead,run,data,steps):
         except ValueError as exc:
             if explicit(seat):raise ValueError(f"第 {i} 步无法续用，{exc}") from None
             continue
+        reviewing=s.get("phase") in ("verify","retest")
+        if any((steps[k-1].get("phase") in ("verify","retest")) != reviewing
+               for k in chosen.get(key,[])):
+            raise ValueError("验证与开发指定了同一会话，未派发")
         chosen.setdefault(key,[]).append(i)
         s["target"]=key
 

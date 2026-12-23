@@ -29,7 +29,7 @@ try{
     return reply.structuredContent;
   }
   const page=await rpc({op:'page'});
-  assert.ok(page.html.includes("2.9.1"));
+  assert.ok(page.html.includes("2.10.0"));
   assert.ok(page.html.includes('id="collapse-sidebar"')&&page.html.includes('id="toggle"'));
   const {readFile,writeFile}=await import("node:fs/promises");
   assert.ok(page.html===await readFile(new URL("../poly-hub/runtime/ui/dist/app.html",import.meta.url),"utf8"));

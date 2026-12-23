@@ -17,7 +17,7 @@ class Interactive(Session):
         if sid and not re.fullmatch(r"session_[a-f0-9-]{36}" if kimi else r"session-[a-zA-Z0-9_-]{1,160}",sid):
             raise ConnectionError("无法核对原生会话标识")
         meta=self.rpc("initialize",protocolVersion=1,clientCapabilities={"elicitation":{"form":{}}},
-                      clientInfo={"name":"Poly Hub","version":"2.9.1"})
+                      clientInfo={"name":"Poly Hub","version":"2.10.0"})
         expected="Kimi Code CLI" if kimi else "deepseek-harness-acp"
         if meta.get("protocolVersion")!=1 or meta.get("agentInfo",{}).get("name")!=expected:
             raise ConnectionError("未核实原生连接")

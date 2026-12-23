@@ -80,7 +80,7 @@ export const shell = html`
         <button data-action="assistant-setup">${icon("sessions",16)}助手与项目</button>
         <button data-action="scan">${icon("scan",16)}扫描本地目录</button>
         <button data-action="reset">${icon("refresh",16)}重置默认分类</button>
-        <small id="hub-version">Poly Hub 2.9.1</small>
+        <small id="hub-version">Poly Hub 2.10.0</small>
       </div>
     </footer>
   </aside>
@@ -93,7 +93,7 @@ export const shell = html`
       <form class="welcome" id="new-form">
         <div class="composer new-box">
           <div class="at-chips" hidden></div>
-          <textarea rows="3" name="prompt" aria-label="会话指令" placeholder="输入任务，@ 助手一起完成…" required></textarea>
+          <textarea rows="3" name="prompt" aria-label="会话指令" placeholder="输入任务，@ 助手，/ 技能…" required></textarea>
           <div id="workflow" hidden>
             <select id="recipe" aria-label="编排模板" hidden>
               <option value="full">四步协作</option>
@@ -255,6 +255,7 @@ export const shell = html`
   <dialog id="modal" aria-labelledby="modal-title"></dialog>
   <dialog id="native-decision" aria-labelledby="native-question"></dialog>
   <dialog id="confirm" aria-labelledby="confirm-title"></dialog>
+  <div id="skill-list" role="listbox" aria-label="技能和命令" hidden></div>
   <div id="mention-list" role="group" aria-label="选择协作助手" hidden></div>
   <dialog id="at-prefs" aria-labelledby="at-title"></dialog>
   <dialog id="studio" aria-labelledby="studio-title"></dialog>

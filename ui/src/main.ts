@@ -1,3 +1,4 @@
+import {SkillMenu,type PickedSkill} from "./skills";
 import {firstRun} from "./first-run";
 import {accessPicker,accessChoice,markSessions,renderInputs,renderDecision,pruneInputs,type NativeInput} from "./interactions";
 import {controlGroup,openOwner,stopping,type StopState} from "./execution";
@@ -62,7 +63,7 @@ type Conversation = {
   focusLatest?: boolean;
 };
 type Cursor={range?:[number,number];direction?:"forward"|"backward"|"none";scroll?:number;left?:number};
-type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number};
+type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];skills?:PickedSkill[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number};
 type NativeSnapshot={
   fresh:Draft;search:Cursor & {text:string};filtersOpen:boolean;focus?:"reply"|"new"|"search"|"stream";
   viewport:ReturnType<ReadingPane["view"]["snapshot"]>;
@@ -75,7 +76,7 @@ type Snapshot = {
   lastLaunch:string;drafts:Map<string,Draft>;conversation?:Conversation;
   data:Dashboard;choices:Map<string,Choice>;native?:NativeSnapshot;
 };
-const version="2.9.1";
+const version="2.10.0";
 start(version,()=>new App({ name:"Poly Hub",version },{}),mount);
 
 function mount(app:App,restore?:Snapshot){
@@ -136,9 +137,9 @@ const narrow = matchMedia("(max-width: 819.98px)");
 paint("app", shell);
 let primed=false;
 const welcome=firstRun(tool,receipt=>{
-  if(receipt?.lead && primed && !current && !newPrompt.value && !data?.setup?.lead)
+  if(receipt?.lead && primed && !current && !hasDraft(newPrompt) && !data?.setup?.lead)
     setEngine(newEngine,receipt.lead);
-  if(receipt?.added.length && !current && !newPrompt.value){
+  if(receipt?.added.length && !current && !hasDraft(newPrompt)){
     state.activeProjectOrSpaceId=receipt.added[0];
     state.expanded.add(receipt.added[0]);
     state.activeOnly=false;
@@ -209,7 +210,7 @@ replySettings.addEventListener("keydown",event=>{
   options[next]?.focus();
 });
 replySettings.addEventListener("toggle",()=>{
-  if(replySettings.open){turns.close();at.close();placeMenus()}
+  if(replySettings.open){turns.close();slash.close();at.close();placeMenus()}
 });
 replySettings.addEventListener("focusout",event=>{
   if(event.relatedTarget && !replySettings.contains(event.relatedTarget as Node))replySettings.open=false;
@@ -227,6 +228,16 @@ const turns=new TurnControls(tool,()=>{if(current)drawControls(current)},notify)
 const progressView=new SessionProgress(()=>{if(current)drawControls(current)});
 let documentScope: string | undefined;
 const flow=new FlowEditor(e=>tool<Catalog>("app_list_models",{engine:e}),drawComposer);
+function hasDraft(field:HTMLTextAreaElement){return !!field.value||!!at.skills(field).length}
+const slash=new SkillMenu(at,(engine,cwd)=>tool("app_list_skills",{engine,cwd}),field=>{
+  if(!data)return;
+  if(field===newPrompt&&!current&&!flow.active)
+    return {engine:newEngine.value as Engine,cwd:directories(folders)[0]||projectFolders()[0]||"",key:"new:"+newProject.value};
+  if(field===draft&&current&&current.intent?.kind!=="steer"&&!(current.executionRoot&&!sessionId(current)))
+    return {engine:replyEngine.value as Engine,cwd:current.job?.cwd||current.session?.cwd||current.detail?.session.cwd||"",key:current.key};
+});
+slash.connect(draft);
+slash.connect(newPrompt);
 const records=new TaskHistory(args=>tool<RecordPage>("app_task_records",args));
 
 
@@ -234,7 +245,7 @@ function drawComposer(){
   if(!data)return;
   at.sync(newPrompt,!flow.active);
   newForm.querySelector<HTMLButtonElement>('[data-action="mode"]')!.hidden=!flow.active;
-  const hint=flow.active?"输入编排目标…":"输入任务，@ 助手一起完成…";
+  const hint=flow.active?"输入编排目标…":"输入任务，@ 助手，/ 技能…";
   if(newPrompt.placeholder!==hint)newPrompt.placeholder=hint;
   const pid=newProject.value;
   const paths=directories(folders);
@@ -722,7 +733,7 @@ function drawDashboard(d: Dashboard) {
         c.detail=undefined;
         void loadConversation();
       }
-    }else if(!c.poly&&!draft.value&&replyEngine.value===c.engine){
+    }else if(!c.poly&&!hasDraft(draft)&&replyEngine.value===c.engine){
       const parent=d.sessions.find(s=>s.poly?.members.some(m=>m.key===key));
       if(parent){
         c.parent=parent;
@@ -775,7 +786,7 @@ async function refresh(withDetail = false) {
       primed=true;
       const lead=d.setup?.lead;
       const fallback=d.setup&&d.setup.revision>0 ? engineIds.find(e=>d.engines[e]?.available) : undefined;
-      if(!current&&!newPrompt.value&&state.engineFilter==="all"&&(lead||fallback)){
+      if(!current&&!hasDraft(newPrompt)&&state.engineFilter==="all"&&(lead||fallback)){
         setEngine(newEngine,lead&&d.engines[lead]?.available ? lead : fallback||lead!);
       }else setupChoices(newEngine);
     }
@@ -1095,7 +1106,7 @@ function drawControls(c: Conversation) {
   const occupied=!!(room?waitingOwner||target&&c.session?.busy_natives?.includes(target):job);
   const mode=turns.render({target:withTeam?"":target,intent:c.intent,independent:!!room&&c.dest==="",
     busy:!withTeam&&occupied});
-  const placeholder=steer?"补充当前任务的要求…":readOnly?"执行记录，返回主会话继续…":native?"继续这个原生会话…":sid?"输入下一步指令，@ 助手一起完成…":"输入下一步指令…";
+  const placeholder=steer?"补充当前任务的要求…":readOnly?"执行记录，返回主会话继续…":native?"继续这个原生会话…":sid?"继续对话，@ 助手，/ 技能…":"输入下一步指令…";
   if(draft.placeholder!==placeholder)draft.placeholder=placeholder;
   const sending=pending.has(replyKey(c));
   if(sending)continuation.setAttribute("aria-busy","true");
@@ -1233,10 +1244,10 @@ async function loadConversation(expand=false, loadedJob?:Job) {
       if(poly?.root!==c.poly.root||!Array.isArray(poly.events))throw new Error("会话内容暂不可用，请重试");
       const same=!reply.revision&&!expand&&JSON.stringify(c.poly)===JSON.stringify(poly);
       const changeEngine=owner(poly)!==c.engine;
-      const follow=replyEngine.value===c.engine&&c.dest===undefined&&!draft.value&&!c.reference;
+      const follow=replyEngine.value===c.engine&&c.dest===undefined&&!hasDraft(draft)&&!c.reference;
       // Keep a draft addressed to its original thread while concurrent
       // completions update the room's default owner.
-      if(c.dest===undefined&&draft.value&&replyTarget.value&&replyTarget.value!=="__missing__"&&
+      if(c.dest===undefined&&hasDraft(draft)&&replyTarget.value&&replyTarget.value!=="__missing__"&&
           c.poly.owner!==poly.owner&&c.poly.events)c.dest=replyTarget.value;
       c.engine=owner(poly);
       c.session.poly=c.poly=poly;
@@ -1317,12 +1328,12 @@ async function loadConversation(expand=false, loadedJob?:Job) {
           c.key=detail.session.key;
           c.job=undefined;
           c.followResult=false;
-        }else if(!draft.value){
+        }else if(!hasDraft(draft)){
           openSession(detail.session,detail);
           return;
         }
       }
-      if(c.followHandoff && c.job && !drawer.open && !modal.open && !draft.value && replyEngine.value===c.engine &&
+      if(c.followHandoff && c.job && !drawer.open && !modal.open && !hasDraft(draft) && replyEngine.value===c.engine &&
          c.job.status!=="failed" && c.job.status!=="cancelled" &&
          progressLinks(detail).some(link=>link.id===c.job?.task_id && link.owner===detail.session.key)){
         progressView.select(detail.session.key,c.job.task_id);
@@ -1336,9 +1347,14 @@ async function loadConversation(expand=false, loadedJob?:Job) {
           failedRun = run;
           c.continuation = undefined;
           notify(`派发失败：${run.error || "后台执行异常"}`);
-          if (!draft.value && run.prompt && !["active","pending","submitting","withdraw"].includes(run.native_delivery?.phase||"")) {
-            draft.value = promptText(run.prompt);
-            drafts.set(c.key, { text: draft.value, engine: replyEngine.value as Engine });
+          if (!hasDraft(draft) && run.prompt && !["active","pending","submitting","withdraw"].includes(run.native_delivery?.phase||"")) {
+            const skill=run.skill;
+            const label=skill?"【技能 "+skill.name+"】":"";
+            if(skill&&skill.seat===0&&run.prompt.startsWith(label)){
+              draft.value=run.prompt.slice(label.length).replace(/^ /,"");
+              at.restoreRoutes(draft,[],[skill]);
+            }else draft.value=promptText(run.prompt);
+            drafts.set(c.key,replyDraft(c));
           }
         } else {
           c.continuation = run && isActive(run) ? run : undefined;
@@ -1379,7 +1395,7 @@ function restoreCursor(field:HTMLInputElement|HTMLTextAreaElement,saved?:Cursor)
   field.scrollLeft=saved?.left||0;
 }
 function replyDraft(c:Conversation):Draft{
-  return {intent:c.intent,text:draft.value,routes:at.routes(draft),engine:replyEngine.value as Engine,
+  return {intent:c.intent,text:draft.value,routes:at.routes(draft),skills:at.skills(draft),engine:replyEngine.value as Engine,
     dest:c.dest,share:includeContext.checked,reference:c.reference,anchor:c.anchor,...cursor(draft)};
 }
 function switchView(c?: Conversation,resuming=false) {
@@ -1387,13 +1403,13 @@ function switchView(c?: Conversation,resuming=false) {
   if(current?.key!==c?.key)files.close();
   if (current) {
     if(!current.job)reading.view.leave(current.key,current.detail,current.turnCount);
-    if (draft.value || current.intent || current.reference || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
+    if (hasDraft(draft) || current.intent || current.reference || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
       drafts.set(current.key,replyDraft(current));
     else drafts.delete(current.key);
   }
   detailVersion++;
   studio.leave();
-  at.close();
+  slash.close();at.close();
   current = c;
   drawInputs();
   loadTurns(current);
@@ -1413,7 +1429,7 @@ function switchView(c?: Conversation,resuming=false) {
   c.anchor=saved?.anchor;
   includeContext.checked=saved?.share??true;
   draft.value = saved?.text ?? "";
-  at.restoreRoutes(draft,saved?.routes);
+  at.restoreRoutes(draft,saved?.routes,saved?.skills);
   setEngine(replyEngine, saved?.engine ?? c.engine);
   paint("detail-error",html``);
   byId<HTMLDetailsElement>("history").open = false;
@@ -1498,7 +1514,7 @@ function openJob(job: Job,followHandoff=false,followResult=false) {
 }
 function newTask(id?: string, focus = true) {
   switchView();
-  if(focus&&!newPrompt.value && flow.active)flow.setMode(false);
+  if(focus&&!hasDraft(newPrompt) && flow.active)flow.setMode(false);
   const scope = id || state.activeProjectOrSpaceId;
   const target = data ? targetProject(data.projects, scope) : scope;
   if (id) state.expanded.add(target);
@@ -1695,7 +1711,7 @@ async function visitSource(c:Conversation,seq:number){
 // Continue in the stopped native thread. This prepares a new, editable
 // message only. Never resubmit the original instruction or replace a draft.
 function draftContinue(c:Conversation,id:string) {
-  if(pending.has(replyKey(c))||draft.value||c.reference||c.intent)
+  if(pending.has(replyKey(c))||hasDraft(draft)||c.reference||c.intent)
     throw Error("请先处理输入框中的草稿或引用");
   if(c.poly){
     const e=c.poly.events?.find(e=>e.job===id&&e.status==="cancelled"&&!e.coordination);
@@ -1860,10 +1876,10 @@ async function runAction(action: string, id: string, item=current,jobId="") {
       const {root,created,existing}=attached;
       await refresh(false);
       const row=data?.sessions.find(s=>s.key===root)||created;
-      const saved=drafts.get(old);
-      const carry=current?.key===old?draft.value:saved?.text;
+      const saved=current?.key===old?replyDraft(current):drafts.get(old);
+      const carry=saved?.text||saved?.skills?.length;
       const dest=existing?"native/"+old:root;
-      if(carry)drafts.set(dest,{text:carry,engine:item.session.engine,share:saved?.share});
+      if(saved&&carry)drafts.set(dest,{text:saved.text,engine:item.session.engine,share:saved.share,skills:saved.skills,routes:saved.routes});
       openSession(row);
       if(existing&&carry)await runAction("poly-native",old);
       drafts.delete(old);
@@ -2168,14 +2184,14 @@ async function runAction(action: string, id: string, item=current,jobId="") {
   }
 }
 
-function finishDraft(c:Conversation,text:string,intent?:Intent,resetRoute=false){
+function finishDraft(c:Conversation,text:string,intent?:Intent,resetRoute=false,skills:PickedSkill[]=[]){
   const saved=drafts.get(c.key);
-  if(saved?.text===text&&saved.intent===intent)drafts.delete(c.key);
+  if(saved?.text===text&&saved.intent===intent&&JSON.stringify(saved.skills||[])===JSON.stringify(skills))drafts.delete(c.key);
   else if(saved?.intent===intent&&saved)saved.intent=undefined;
   if(current?.key!==c.key||current.intent!==intent)return;
   current.intent=undefined;
-  if(draft.value===text){
-    draft.value="";
+  if(draft.value===text&&JSON.stringify(at.skills(draft))===JSON.stringify(skills)){
+    draft.value="";at.restoreRoutes(draft);
     current.anchor=undefined;
     if(resetRoute){
       current.dest=undefined;includeContext.checked=true;
@@ -2254,6 +2270,10 @@ async function submit(form: HTMLFormElement, run: boolean) {
     if(version===modalVersion)closeModal();
     await refresh(true);return;
   }
+  const field=form===newForm?newPrompt:draft;
+  const skills=form===newForm||form===continuation?at.skills(field):[];
+  if(skills.length&&(!run||(form===newForm?flow.active:current?.intent?.kind==="steer")))
+    throw Error("技能请随常规消息发送，或先移除技能标签");
   if(form===newForm&&flow.active){
     const origin=current;
     const paths=directories(folders);
@@ -2263,7 +2283,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
       project_id,prompt,steps,session_id:flow.origin||undefined,cwd:paths[0],extra_dirs:paths.slice(1),run_immediately:run});
     if(newPrompt.value===fd.get("prompt"))newPrompt.value="";
     if(r.run?.ok===false)notify(r.run.error||"启动失败");
-    if(current===origin&&!newPrompt.value&&flow.active&&!drawer.open&&!modal.open)showTrace(r.task.id);
+    if(current===origin&&!hasDraft(newPrompt)&&flow.active&&!drawer.open&&!modal.open)showTrace(r.task.id);
     await refresh();return;
   }
   if (form.id === "modal-project-form") {
@@ -2305,21 +2325,28 @@ async function submit(form: HTMLFormElement, run: boolean) {
   // their original recipient even when it names another assistant.
   const nativeOnly=form===continuation&&!!(current?.parent||current?.executionRoot);
   const invited=nativeOnly?[]:mentions(prompt);
-  const routed=invited.length?at.encode(form===continuation?draft:newPrompt,prompt):prompt;
+  const routed=at.encode(field,prompt,engine as Engine,invited);
+  const sameSkills=(other:PickedSkill[]=[])=>JSON.stringify(other)===JSON.stringify(skills);
+  const unchangedDraft=()=>field.value===prompt&&sameSkills(at.skills(field));
+  const clearSent=()=>{
+    field.value="";
+    at.restoreRoutes(field);
+    if(field===newPrompt)at.sync(field,!flow.active);
+  };
   if(invited.length&&data?.mention_routing!==1)throw new Error("协作服务还未更新，请重新进入 Poly Hub。草稿已保留。");
-  if(invited.length>8)throw new Error("一轮最多安排 8 个 @ 步骤");
+  if(invited.length>8)throw new Error("一轮最多 @ 助手 8 次");
   if(invited.length&&!run)throw new Error("@ 编排请直接发送，或在助手名前加反斜杠作为普通文字保存");
   if(invited.length&&form===continuation&&(!current||!sessionId(current)))
     throw new Error("请在主会话中使用 @ 编排");
-  at.close();
+  slash.close();at.close();
   const {args:permissions,commit:commitAccess}=accessChoice(form,engine as Engine);
   if(permissions.permission_mode&&(!run&&form===newForm||invited.length||data?.interaction_version!==1))
     throw Error("当前发送方式不能应用所选权限，请核对后重新选择");
-  const choice = {...selection(form),...permissions};
+  const choice = {...selection(form),...permissions,...(skills.length?{skills}:{})};
   let started: Job | undefined;
   let target = current;
   if (form === continuation && target) {
-    if (!prompt.trim()) throw new Error("请填写执行指令");
+    if (!routed.trim()) throw new Error("请填写执行指令");
     const from = sourceFor(target);
     const modern=data?.turns_version===1;
     const intent=target.intent;
@@ -2352,7 +2379,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
         if(!attached)return;
         root=attached.root;
         room=attached.created.poly!;
-        if(current!==target||draft.value!==before){
+        if(current!==target||!unchangedDraft()){
           await refresh(false);
           throw Error("已接入主会话，草稿已变化，未发送指令");
         }
@@ -2379,7 +2406,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
           const result=await turns.submit(method,args,intent);
           commitAccess();
           if(result.queued){
-            finishDraft(target,before,intent,true);
+            finishDraft(target,before,intent,true,skills);
             showQueued(result.queued);
             return;
           }
@@ -2392,11 +2419,11 @@ async function submit(form: HTMLFormElement, run: boolean) {
         if(newLock)await refresh(true);
         throw err;
       }finally{if(newLock)pending.delete(newLock)}
-      if(drafts.get(target.key)?.text===before)drafts.delete(target.key);
+      if(drafts.get(target.key)?.text===before&&sameSkills(drafts.get(target.key)?.skills))drafts.delete(target.key);
       if(current?.key===target.key){
         target=current;
-        const unchanged=draft.value===before;
-        if(unchanged){draft.value="";target.anchor=undefined;target.reference=undefined;updatePressed()}
+        const unchanged=unchangedDraft();
+        if(unchanged){clearSent();target.anchor=undefined;target.reference=undefined;updatePressed()}
         if(target.intent===intent)target.intent=undefined;
         replySettings.open=false;
         if(parent){
@@ -2426,13 +2453,13 @@ async function submit(form: HTMLFormElement, run: boolean) {
     } else {
       const args={
         project_id: from.sessionId||target.job ? from.projectId : targetProject(data?.projects || [], from.projectId),
-        engine, session_id: from.sessionId || undefined, cwd: from.cwd, extra_dirs: from.extra_dirs, prompt, ...choice,
+        engine, session_id: from.sessionId || undefined, cwd: from.cwd, extra_dirs: from.extra_dirs, prompt:routed, ...choice,
       };
       if(modern){
         const result=await turns.submit("app_dispatch",args,intent,from.sessionId?undefined:target.job?.id);
         commitAccess();
         if(result.queued){
-          finishDraft(target,prompt,intent);
+          finishDraft(target,prompt,intent,false,skills);
           showQueued(result.queued);
           return;
         }
@@ -2445,36 +2472,36 @@ async function submit(form: HTMLFormElement, run: boolean) {
     }
     if(current?.key===target.key)target=current;
     if(current===target){
-      if(draft.value===fd.get("prompt"))draft.value="";
+      if(unchangedDraft())clearSent();
       replySettings.open=false;
     }
-    if (drafts.get(target.key)?.text === fd.get("prompt")) drafts.delete(target.key);
+    if (drafts.get(target.key)?.text === fd.get("prompt")&&sameSkills(drafts.get(target.key)?.skills)) drafts.delete(target.key);
   } else if (form === newForm) {
-    if (!prompt.trim()) throw new Error("请填写任务指令");
+    if (!routed.trim()) throw new Error("请填写任务指令");
     const paths = directories(folders);
-    const payload = { project_id, engine, prompt, ...choice, cwd: paths[0], extra_dirs: paths.slice(1) };
+    const payload = { project_id, engine, prompt:routed, ...choice, cwd: paths[0], extra_dirs: paths.slice(1) };
     if (run) {
       const result=await tool<{job:Job;root?:string;room?:Room}>(invited.length?"app_mention_send":"app_dispatch",
-        invited.length?{...payload,prompt:routed,token:requestId(),invited}:payload);
+        invited.length?{...payload,token:requestId(),invited}:payload);
       commitAccess();
       if(result.root&&result.room){
         const {job,root,room}=result;
         // Only a successful creation can take us out of an incompatible
         // filter. Do not disturb a different view while a send is in flight.
-        if(current===target && newPrompt.value===fd.get("prompt") &&
+        if(current===target && unchangedDraft() &&
             (state.kindFilter==="native" || state.pinnedOnly || state.query ||
              state.engineFilter!=="all" && state.engineFilter!==engine))clearFilters(false);
         state.expanded.add(project_id);
         const space=data?.projects.find(row=>row.id===project_id)?.parent_id;
         if(space)state.expanded.add(space);
-        if(form===newForm&&newPrompt.value===fd.get("prompt")){setDirectories(folders, [], projectFolders());showCwd(false)}
-        if(newPrompt.value===fd.get("prompt"))newPrompt.value="";
+        if(form===newForm&&unchangedDraft()){setDirectories(folders, [], projectFolders());showCwd(false)}
+        if(unchangedDraft())clearSent();
         at.sync(newPrompt,true);
         await refresh(false);
-        if(current===target&&!newPrompt.value){
+        if(current===target&&!hasDraft(newPrompt)){
           const row=data?.sessions.find(s=>s.key===root);
           const session=row||{id:root.slice(root.indexOf(":")+1),key:root,engine:job.engine,project_id:project_id,
-            title:prompt.trim().slice(0,60),cwd:job.cwd,live_state:"running",poly:room} as Session;
+            title:routed.trim().slice(0,60),cwd:job.cwd,live_state:"running",poly:room} as Session;
           openSession({...session,poly:session.poly||room});
         }
         return;
@@ -2483,8 +2510,8 @@ async function submit(form: HTMLFormElement, run: boolean) {
     } else {
       await tool("app_create_task", { ...payload, title: prompt.trim().split("\n")[0].slice(0, 48), run_immediately: false });
     }
-    if (newPrompt.value === fd.get("prompt")) newPrompt.value = "";
-    if (JSON.stringify(paths) === JSON.stringify(directories(folders)) && !newPrompt.value) {
+    if(unchangedDraft())clearSent();
+    if (JSON.stringify(paths) === JSON.stringify(directories(folders)) && !hasDraft(newPrompt)) {
       setDirectories(folders, [], projectFolders());
       showCwd(false);
     }
@@ -2498,11 +2525,11 @@ async function submit(form: HTMLFormElement, run: boolean) {
     return;
   }
   if (started) {
-    if (target === current && !modal.open && !drawer.open && (form!==newForm||!newPrompt.value))
+    if (target === current && !modal.open && !drawer.open && (form!==newForm||!hasDraft(newPrompt)))
       openJob(started,started.relay_mode==="handoff",true);
   } else notify("已存为待办");
   await refresh(!started && !!current);
-  if (!started && target === current && !modal.open && !drawer.open && !newPrompt.value) {
+  if (!started && target === current && !modal.open && !drawer.open && !hasDraft(newPrompt)) {
     records.reset();
     openDrawer("records");
   }
@@ -2643,6 +2670,7 @@ listen(document,"change", event => {
     setScope(el.value);
   }
   if (el === newEngine || el === replyEngine) {
+    slash.close();
     if(el===newEngine){setEngine(el,el.value as Engine);drawComposer()}
     if (el === replyEngine && current) {
       if(current.reference)current.reference.manual=true;
@@ -2889,7 +2917,7 @@ function boot() {
       byId("filter-options").hidden=!native.filtersOpen;
       byId("session-filters").setAttribute("aria-expanded",String(native.filtersOpen));
       newPrompt.value=native.fresh.text;
-      at.restoreRoutes(newPrompt,native.fresh.routes);
+      at.restoreRoutes(newPrompt,native.fresh.routes,native.fresh.skills);
       progressView.resume(native.progress);
       restoreResponses(native.responses);
     }
@@ -2998,9 +3026,9 @@ function readyForUpdate(){
     // An active Harness can outlive this view. Only wait for partial edits,
     // uncommitted actions or a frame that cannot be reconstructed faithfully.
     return !assign.disabled&&!current?.expanding&&(!current||!!current.detail||!!current.job)&&
-      !document.querySelector('dialog[open],#mention-list:not([hidden]),#message-menu:not([hidden]),#compose-extra[open],.decision :focus');
+      !document.querySelector('dialog[open],#mention-list:not([hidden]),#skill-list:not([hidden]),#message-menu:not([hidden]),#compose-extra[open],.decision :focus');
   }
-  if(pendingForks.size||data.counts.active_jobs||newPrompt.value||draft.value)return false;
+  if(pendingForks.size||data.counts.active_jobs||hasDraft(draft)||hasDraft(newPrompt))return false;
   if(current && (current.intent||activeJob(current)||current.expanding||current.dest!==undefined||!includeContext.checked||
     replyEngine.value!==current.engine||!reading.view.atEnd))return false;
   return true;
@@ -3016,7 +3044,7 @@ const checkUpdate=sidebarUpdates(app,version,readyForUpdate,():Snapshot=>{
   }
   const focused=document.activeElement;
   const native:NativeSnapshot|undefined=standalone?{
-    fresh:{text:newPrompt.value,routes:at.routes(newPrompt),engine:newEngine.value as Engine,...cursor(newPrompt)},
+    fresh:{text:newPrompt.value,routes:at.routes(newPrompt),skills:at.skills(newPrompt),engine:newEngine.value as Engine,...cursor(newPrompt)},
     search:{text:search.value,...cursor(search)},filtersOpen:!byId("filter-options").hidden,
     focus:focused===draft?"reply":focused===newPrompt?"new":focused===search?"search":focused===stream?"stream":undefined,
     viewport:reading.view.snapshot(),progress:progressView.snapshot(),responses:savedResponses(),

@@ -185,14 +185,29 @@ function simulateMentions(a:any){
   const {job}=simulate({...a,kind:"say"});
   const room=rooms.get(a.root);
   room.events.at(-1).coordination={phase:"done",steps:a.invited.map((engine:string,i:number)=>({
-    step:i+1,engine,status:"done",...preferences.agents[engine],task:i?"核对访谈原话":"归纳用户反馈",
+    step:i+1,engine,skill:a.skills?.find((s:any)=>s.seat===i+1),status:"done",...preferences.agents[engine],task:i?"核对访谈原话":"归纳用户反馈",
     after:i?[i]:[],output:i?"两条反馈来自不同用户，两人均提到重复选择目录。":"3 人中有 2 人提到重复选择目录。"
   }))};
-  for(const step of room.events.at(-1).coordination.steps){
-    const id="worker-"+(++seq),key=step.engine+":"+id;
+  const event=room.events.at(-1);
+  // Synthetic one-mention example for the offline preview only.
+  if(a.invited.length===1&&/(独立|单独).*(验证|测试|复核).*修复/s.test(a.prompt)){
+    const first=event.coordination.steps[0];
+    event.coordination.steps=[
+      ["task","实现目录选择器","新增最近访问目录。",""],
+      ["verify","独立验证","窄屏下长目录名遮住了选择按钮。","issues"],
+      ["fix","修复窄屏遮挡","长目录名改为省略显示，保留完整路径提示。",""],
+      ["retest","复测","宽屏、窄屏下均可点击选择按钮。","pass"]
+    ].map(([stage,task,output,verdict],i)=>({...first,step:i+1,stage,task,output,verdict,
+      after:i?[i]:[],skill:i?undefined:first.skill,route:i<2?"new":"resume"}));
+    event.reply=job.output="**示例结果**\n\n已修复长目录名遮挡按钮的问题。宽屏和窄屏复测均通过。";
+    transcript[event.native].at(-1).text=event.reply;
+  }
+  for(const step of event.coordination.steps){
+    const id=step.route==="resume"?event.coordination.steps[step.step-3].sid:"worker-"+(++seq);
+    const key=step.engine+":"+id;
     step.sid=id;
-    children.push({...session(step.engine,step.task,""),key,id,execution_root:a.root});
-    transcript[key]=[{role:"user",text:step.task},{role:"assistant",text:step.output}];
+    if(step.route!=="resume")children.push({...session(step.engine,step.task,""),key,id,execution_root:a.root});
+    (transcript[key]??=[]).push({role:"user",text:step.task},{role:"assistant",text:step.output});
   }
   return {job,root:a.root,room};
 }
@@ -355,6 +370,11 @@ export class App {
       case "app_mention_send":return result(simulateMentions(a));
       case "app_poly_send":return result(simulate(a));
       case "app_poly_detail":return result({poly:{...rooms.get(a.root),studio:overview(a.root)}});
+      case "app_list_skills":return result({items:[
+        {name:"review",description:"检查修改与回归风险",scope:"项目",id:"a".repeat(64)},
+        {name:"notes",description:"整理讨论记录",scope:"个人",id:"b".repeat(64)},
+        {name:a.engine+"-guide",description:"当前助手使用示例",scope:"内置",id:"c".repeat(64)}
+      ]});
       case "app_list_models":
         if(w.waitForModels?.[a.engine]) await w.waitForModels[a.engine];
         return result(PREVIEW_MODELS[a.engine]||{models:[]});

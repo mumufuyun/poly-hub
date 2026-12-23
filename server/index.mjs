@@ -45,6 +45,10 @@ const sidebarRelease = process.env.POLY_HUB_CODEX==="1" ? Object.freeze({
 }) : undefined;
 // Keep the optional approval token so already-open 1.6.x sidebars can route
 // requests to the new handler. Removing it changes the MCP contract hash.
+const skillPicks=z.array(z.object({
+  seat:z.number().int().min(0).max(8),engine:z.enum(["codex","agy","kimi","deepseek"]),
+  name:z.string().min(1).max(96),id:z.string().regex(/^[a-f0-9]{64}$/)
+}).strict()).max(8).optional();
 const legacyWorkspaceApproval = z.string().regex(/^[a-f0-9]{64}$/).optional();
 const APP_ONLY_META = { ui: { visibility: ["app"] } };
 
@@ -515,6 +519,7 @@ registerAppOnlyTool(
   "Dispatch a new task or continue an existing session in background",
   z.object({
     workspace_approval: legacyWorkspaceApproval,
+    skills: skillPicks,
     return_job_id: z.string().optional(),
     permission_mode:z.string().optional(),
     engine: z.string(),
@@ -651,6 +656,8 @@ registerAppOnlyTool(server,"app_open_reference","Open a link the user clicked in
   target:z.string().min(1).max(8192),cwd:z.string().max(4096).optional()
 }).strict(),args=>openReference(args));
 
+privateAction("app_list_skills","List local skill metadata for this assistant and working directory",
+  z.object({engine:engineId,cwd:z.string().max(4096).optional()}).strict(),"list-skills");
 privateAction("app_first_run","Check native login or import chosen local projects",z.object({
   action:z.enum(["detect","preview","finish"]),revision:z.number().int().optional(),
   engines:z.array(engineId).max(4).optional(),lead:engineId.optional(),
@@ -673,7 +680,7 @@ privateAction("app_mention_retry","Retry one confirmed step and optionally its u
 }).strict(),"mention-retry");
 privateAction("app_mention_send","Coordinate the agents named in a single message and return to the lead",z.object({
   workspace_approval: legacyWorkspaceApproval,
-  ...replyFields,kind:z.enum(["say","call"]).optional(),
+  skills:skillPicks,...replyFields,kind:z.enum(["say","call"]).optional(),
   continuation_mode:z.enum(["auto","reuse","new","fork"]).optional(),
   ...mentionChoice,root:z.string().min(1).max(500).optional(),project_id:z.string().min(1),target:z.string().default(""),
   version:z.number().int().nonnegative().default(0),include:z.boolean().default(true),
@@ -704,7 +711,7 @@ privateAction("app_poly_detail", "Sync public turns of a linked Poly conversatio
 }).strict(),"poly-detail");
 privateAction("app_poly_send", "Send one turn, switch assistant or make a one-off call", z.object({
   workspace_approval: legacyWorkspaceApproval,
-  permission_mode:z.string().optional(),...replyFields,root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
+  skills:skillPicks,permission_mode:z.string().optional(),...replyFields,root:z.string().min(1),project_id:z.string(),engine:engineId,target:z.string(),
   version:z.number().int().nonnegative(),kind:z.enum(["say","call","native"]),
   continuation_mode:z.enum(["auto","reuse","new","fork"]).default("auto"),
   prompt:z.string().max(48000).regex(/\S/),include:z.boolean().optional(),

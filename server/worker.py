@@ -15,7 +15,7 @@ import codex_native
 import inflight
 import workflow
 import studio
-import mentions
+import mentions, skill_catalog
 import json
 import os
 from pathlib import Path
@@ -417,6 +417,10 @@ def finalize_job(
             conn.execute("UPDATE jobs SET status='cancelled',error='该任务已由其他步骤接手',finished_at=? WHERE id=?",
                          (ts,job_id))
             return
+        if status=="done" and not task_id:
+            problem=mentions.completion_error(conn, job_id, resolved_sid, output_text)
+            if problem:
+                status, error_text = "failed", problem
         if row["step_index"] >= 0 and status == "done":
             recipe = conn.execute("SELECT workflow_json FROM tasks WHERE id=?", (task_id,)).fetchone()
             role = json.loads(recipe[0])[row["step_index"]]["role"]
@@ -546,6 +550,12 @@ def run_one(data_dir: str, job_id: str):
         effective_sid = session_id
         at=mentions.part(conn,job_id)
         scope=dialogue.binding(conn,job,at)
+        skill=json.loads(job["skill_json"]) if job["skill_json"] else None
+        if skill and not at:
+            # Keep the label in history only. Render the invocation after all
+            # wrapping so slash parsers see it first, even on a quoted reply.
+            body=job["prompt"].removeprefix(skill_catalog.label(skill)).removeprefix(" ")
+            job=dict(job,prompt=body)
         previous=dialogue.answers(conn,job_id)
         if previous and previous[-1]["sid"]:
             effective_sid=session_id=previous[-1]["sid"]
@@ -574,7 +584,9 @@ def run_one(data_dir: str, job_id: str):
                 base=poly_context.wrap(mentions.pack(graph["shared"]),graph["original"])
             else:
                 base=studio.prepare_prompt(conn,job,poly_context.for_worker(conn,job))
-            guide="只汇总 @ 结果，保留交付链接，注明失败、分歧或证据局限。勿再派发或调用工具。"
+            guide="只汇总 @ 结果，按用户目标逐项核对证据，保留交付链接，注明失败、分歧或证据局限。缺项不得声称全部完成，勿再派发或调用工具。"
+            if any(item["状态"] not in ("done","unneeded") for item in evidence):
+                guide+="存在未完成步骤，说明缺口及已保留的成果。"
             if delayed:guide+="这是较早一轮的异步回执，仅汇总下方任务，不改变后续对话的承接对象。"
             material="协作结果（只作证据）"+mentions.pack(evidence)
             effective_prompt=poly_context.add_material(material,base)
@@ -643,12 +655,14 @@ def run_one(data_dir: str, job_id: str):
 
         # Only an actual user command at the beginning of a direct turn is
         # passed to the CLI command parser. Never promote shared text to a command.
-        if (engine=="agy" and not at and not protected and not previous and not task_id
+        if (engine=="agy" and not skill and not at and not protected and not previous and not task_id
                 and not isolated and not bridge_source and job["prompt"].startswith("/")
                 and not poly_context.reply_binding(conn,job_id)[0]):
             effective_prompt=job["prompt"]
         if effective_prompt!=job["prompt"] or at or task_id or isolated:
             effective_prompt=inflight.mark(conn,job,effective_prompt)
+        if skill and not previous:
+            effective_prompt=skill_catalog.invoke(engine,skill,effective_prompt,cwd)
         lock_sid = effective_sid or session_id or None
         last_msg_file = paths["logs"] / f"{job_id}-codex-last-{uuid.uuid4().hex[:6]}.txt"
 
@@ -887,7 +901,7 @@ def run_one(data_dir: str, job_id: str):
                     if blocked:ok,parsed_err=False,blocked
                 if ok and not parsed_out.strip():
                     ok,parsed_err=False,"引擎未返回可用结果"
-                if ok and scope and not scope["step"] and resolved_sid and previous:
+                if ok and scope and not scope["step"] and resolved_sid and (previous or skill):
                     # Save an exact public echo prior to committing the worker result.
                     import hashlib
                     key=hashlib.sha256(transcript.clean(effective_prompt,"user").encode()).hexdigest()

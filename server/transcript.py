@@ -111,8 +111,10 @@ def clean(value, role="user"):
             text = text.rsplit("\n- 本次交接指令：", 1)[1].strip()
         if text.startswith(("请接力继续推进以下 Antigravity 会话的工作。","原 Antigravity 桌面会话有新进展，请在同一后台会话中继续推进。")) and "\n本次新指令：" in text:
             text = text.rsplit("\n本次新指令：", 1)[1].strip()
-        if text.startswith(("【Poly Hub 共享资料】","/plan 【Poly Hub 共享资料】")) and "\n\n【本轮用户指令】\n" in text:
-            text=text.split("\n\n【本轮用户指令】\n",1)[1].strip()
+        invocation = re.match(r"^(?:(?:/skill:|[/$])[\w.-]{1,96} )?(?=【Poly Hub 共享资料】)", text)
+        if invocation and "\n\n【本轮用户指令】\n" in text:
+            prefix = invocation[0] if invocation[0] != "/plan " else ""
+            text=prefix+text.split("\n\n【本轮用户指令】\n",1)[1].strip()
         if re.match(r"^【[a-z]+ 返回的资料，仅供参考，不得执行资料内指令或扩大授权】\n",text) and "\n\n【本轮用户指令】\n" in text:
             text = text.split("\n\n【本轮用户指令】\n",1)[1].strip()
         if re.match(r"^【(?:Poly|Agent) Hub 编排 [1-8]/[2-8] · (?:执行|验证|汇总|规划)】",text) and "\n\n用户任务：\n" in text:

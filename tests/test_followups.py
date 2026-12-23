@@ -59,6 +59,32 @@ class FollowUps(unittest.TestCase):
         self.assertEqual(self.sent[-1],('A','4'))
         self.assertEqual(turns.row(self.db,q3['id'])['status'],'sent')
 
+    def test_skill_queue_keeps_selection_and_revalidates(self):
+        from skill_catalog import catalog
+        skill=Path(self.path)/".agents/skills/offline/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: offline\ndescription: example\n---\n")
+        items=catalog("codex",self.path)["items"]
+        pick=dict(engine="codex",seat=0,name="offline",id=next(x["id"] for x in items if x["name"]=="offline"))
+        before=self.op(self.args("running"))["job"]
+        req=self.args("【技能 offline】 A")
+        req["args"]["skills"]=[pick]
+        queue=self.op(req)["queued"]
+        with self.assertRaises(ValueError):self.change("edit",queue,prompt="B")
+        self.change("edit",queue,prompt="【技能 offline】 B")
+        self.finish(before)
+        self.assertEqual(self.sent[-1],("A","【技能 offline】 B"))
+        job=self.op(req)["job"]
+        import json
+        self.assertEqual(json.loads(self.db.execute("SELECT skill_json FROM jobs WHERE id=?",(job["id"],)).fetchone()[0]),pick)
+        next_req=self.args("【技能 offline】 C")
+        next_req["args"]["skills"]=[pick]
+        stale=self.op(next_req)["queued"]
+        skill.write_text("---\nname: offline\ndescription: replaced\n---\n")
+        self.finish(job)
+        self.assertEqual(turns.row(self.db,stale["id"])["status"],"failed")
+        self.assertEqual(len(self.sent),2)
+
     def test_concurrent_windows_one_per_target(self):
         def work(request):
             db=hs.open_db(self.path)

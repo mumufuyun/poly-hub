@@ -72,6 +72,42 @@ else:print(out)
                version=0,token=uuid.uuid4().hex,prompt="请@Kimi 给出方案，@DeepSeek 独立分析，然后交给 @Codex 复核",
                invited=["kimi","deepseek","codex"],action="run")
         return mentions.handle(bridge,self.db,self.d,{**p,**kw})
+    def skill(self,engine,seat,name):
+        folder=self.src/".agents/skills"/name
+        folder.mkdir(parents=True,exist_ok=True)
+        (folder/"SKILL.md").write_text("---\nname: "+name+"\ndescription: test\n---\ninternal")
+        items=worker.skill_catalog.catalog(engine,self.src)["items"]
+        item=next(i for i in items if i["name"]==name)
+        return dict(seat=seat,engine=engine,id=item["id"],name=name)
+
+    def test_skill_seats_survive_planner_and_same_engine(self):
+        picks=[self.skill("kimi",1,"first"),self.skill("deepseek",2,"second"),self.skill("kimi",3,"third")]
+        lead=self.start(prompt="@Kimi[新建]【技能 first】 给出方案 @DeepSeek【技能 second】 独立分析 @Kimi【技能 third】 复核",
+                        invited=["kimi","deepseek","kimi"],skills=picks)["job"]["id"]
+        self.assertEqual(worker.run_job(self.d,lead),0)
+        self.assertEqual(len(self.commands),5)
+        planner,*jobs,summary=self.commands
+        self.assertNotIn("【技能",planner["prompt"])
+        for call in (planner,summary):
+            self.assertFalse(call["prompt"].startswith(("/","$")))
+        self.assertEqual({(j["engine"],j["prompt"].split(" ",1)[0]) for j in jobs},
+                         {("kimi","/skill:first"),("deepseek","/second"),("kimi","/skill:third")})
+        for j in jobs:
+            self.assertEqual(j["prompt"].count("/skill:")+j["prompt"].count("/second"),1)
+            self.assertNotIn("【技能",j["prompt"])
+        self.assertEqual([step["skill"] for step in mentions.progress(self.db,lead)["steps"]],picks)
+
+    def test_single_skill_worker_preserves_argument_and_unselected_text(self):
+        for eng,prefix in (("agy","/"),("codex","$"),("deepseek","/"),("kimi","/skill:")):
+            pick=self.skill(eng,0,"example")
+            args=dict(engine=eng,prompt="【技能 example】 内容 /file/a",project_id="unassigned",cwd=str(self.src))
+            result=bridge.cmd_dispatch(self.db,self.d,dict(args,skills=[pick]))
+            self.assertEqual(worker.run_job(self.d,result["job"]["id"]),0)
+            self.assertEqual(self.commands[-1]["prompt"],prefix+"example 内容 /file/a")
+            plain=bridge.cmd_dispatch(self.db,self.d,args)
+            self.assertEqual(worker.run_job(self.d,plain["job"]["id"]),0)
+            self.assertEqual(self.commands[-1]["prompt"],args["prompt"])
+
     def test_native_delegate_executes_then_only_summarizes(self):
         self.steps=[dict(id=1,task="核查昨晚的两篇报告，更新飞书文档",access="native",after=[],session=0)]
         lead=self.start(prompt="@Antigravity 核查昨晚的两篇报告，更新飞书文档",invited=["agy"])["job"]["id"]

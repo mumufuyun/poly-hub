@@ -16,7 +16,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const SERVER_JS = path.join(PLUGIN_ROOT, "server", "index.mjs");
 const BRIDGE_PY = path.join(PLUGIN_ROOT, "server", "bridge.py");
 const APP_HTML = path.join(PLUGIN_ROOT, "ui", "dist", "app.html");
-const appUri=`ui://agent-hub/app-2.9.1-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.10.0-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
 async function runBridge(dataDir, subcmd, args = []) {
   const { stdout } = await execFileAsync(
     "python3",
@@ -106,7 +106,7 @@ async function main() {
       "app_get_dashboard","app_task_records",
       "app_dispatch","app_fork_codex",
       "app_pick_folders",
-      "app_list_models",
+      "app_list_models","app_list_skills",
       "app_create_task",
       "app_handoff",
       "app_reset_taxonomy",
@@ -158,6 +158,15 @@ async function main() {
       await invoke("app_session_preference",{engine:"codex",session_id:codexSess.id,alias:"",pinned:false});
       console.log("[PASS] MCP exact pins, multi-term search and handoff preview");
     }
+    const skill=path.join(tmpDataDir,".agents","skills","sample","SKILL.md");
+    await fs.mkdir(path.dirname(skill),{recursive:true});
+    await fs.writeFile(skill,"---\nname: sample\ndescription: Sample skill\n---\nHidden instructions");
+    for(const engine of ["codex","agy","kimi","deepseek"]){
+      const catalog=await invoke("app_list_skills",{engine,cwd:tmpDataDir});
+      assert.ok(catalog.items.some(i=>i.name==="sample"&&i.scope==="项目"));
+      assert.ok(!JSON.stringify(catalog).includes("Hidden instructions"));
+    }
+    console.log("[PASS] App-only skill discovery for four engines");
     const models = await client.callTool({ name: "app_list_models", arguments: { engine: "codex" } });
     assert.ok(!models.isError && Array.isArray(models.structuredContent.models));
     const args = { engine: "codex", title: "目录保存测试", cwd: tmpDataDir, extra_dirs: [PLUGIN_ROOT], run_immediately: false };

@@ -6,6 +6,17 @@ Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions toget
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
 
+## 2.10.0 on main
+
+Type `/` in a new message or reply to search the active assistant’s local skills by name or description. Use the arrow keys to move, Enter or Tab to select, and Esc to close the menu. Click × on a selection to remove it.
+
+- **Choose a skill per mention.** Select `@Codex`, type `/` and pick a skill. Add `@Kimi` and choose another skill for the next task. Repeated mentions of the same assistant keep their own selections.
+- **Assign several steps with one mention.** Try “Implement a directory picker, have @Codex independently verify it, then fix the issues and retest.” The verification starts in a separate session by default. Fixes can return to the developer’s session.
+
+The native assistant handles skill execution and permissions. A selection applies to the first step for that mention. The menu also offers `/mention`, `/models` and, when available, `/workflow`.
+
+[Build or preview from source](#build-from-source) to try these features. The offline preview uses simulated skills and results. The 2.9.1 downloads below predate both changes.
+
 ## Try 2.9.1
 
 **Antigravity CLI 1.6.2** · Select 按需批准 to review individual permission requests. If the interactive handshake fails, the prompt stays unsent. Turbo requires a verified version and explicit consent. Check any work completed before an earlier failure. Upgrading does not retry it.
@@ -59,7 +70,7 @@ Choose a lead assistant and try this message.
 
 > Define acceptance criteria. Ask @Codex to implement the directory picker, then ask a second @Codex to verify it against the criteria. Summarize the changes and list unresolved issues.
 
-Each mention creates a step. The lead plans and summarizes. Click a result to inspect the corresponding native session. Use the assistant picker to hand off the next turn or **@ → 手动编排 → 并行** to compare independent answers.
+On main, the lead plans up to eight steps. If the hub detects missing verification or repair stages, it asks the planner to try again once before dispatch. Missing verification evidence or a failed retest leaves the workflow incomplete. A clean check can skip a final fix and retest when nothing else depends on them. Click a result to inspect the corresponding native session. Use the assistant picker to hand off the next turn or **@ → 手动编排 → 并行** to compare independent answers.
 
 ## Opening files
 

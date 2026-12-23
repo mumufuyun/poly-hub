@@ -6,7 +6,8 @@ import json,os,re,time,uuid
 import hub_store as hs
 import group_control as groups
 import agy_review
-import mention_routes
+import mention_routes, mention_plan, skill_catalog
+from mention_plan import parse_plan
 import runtime_options as options
 import poly,poly_context,workflow,workspaces,dialogue
 
@@ -57,19 +58,24 @@ def handle(api,db,directory,p):
     prompt=p["prompt"].strip()
     invited=names(prompt)
     if not 1<=len(invited)<=MAX or invited!=p["invited"]:
-        raise ValueError("请检查正文中的 @ 助手，每轮可安排 1 至 8 个步骤")
+        raise ValueError("请检查正文中的 @ 助手，每轮可点名 1 至 8 次")
     if not MARKS.sub("",prompt).strip(" \n，,。:：、"):raise ValueError("请补充要交给助手的任务")
     if '\0' in prompt:raise ValueError("请删除无效字符")
+    picks=skill_catalog.validate(p.get("skills"),engine,prompt,invited,MARKS,mention_routes.TAG)
     saved=prefs(db)
     seats=[]
     for eng in invited:
         choice=dict(engine=eng,**saved["agents"].get(eng,{}))
         options.validate(eng,directory,choice.get("model",""),choice.get("reasoning_effort",""))
+        if len(seats)+1 in picks:
+            choice["skill"]=picks[len(seats)+1]
         seats.append(choice)
     modes=mention_routes.instructions(prompt,MARKS)
     for match in reversed([m for m in MARKS.finditer(prompt) if m[1]]):
         tag=mention_routes.TAG.match(prompt,match.end())
-        if tag:prompt=prompt[:match.end()]+" "+prompt[tag.end():].lstrip(" ")
+        if tag:
+            suffix=prompt[tag.end():]
+            prompt=prompt[:match.end()]+("" if suffix.startswith("【技能 ") else " ")+suffix.lstrip(" ")
     prompt=prompt.strip()
     if not MARKS.sub("",prompt).strip(" ，。:：、"):raise ValueError("请补充要交给助手的任务")
     # A targeted reply is a one-turn call. The summary must not replace
@@ -143,7 +149,15 @@ def bind(db,jid,spec):
     data=dict(seats=spec["mention"],threads=threads,shared=context,steps=[])
     if material:data["reply_source"]=jid
     gid="at-"+uuid.uuid4().hex
-    studio.save_run(db,dict(spec,action="mention",mode="shared"),gid,data,"",job["cwd"],{})
+    # The visible message retains the selections. Neither the planner nor
+    # other delegates receive invocations in their copy of the request.
+    plain=spec["prompt"]
+    for seat,match in reversed(list(zip(spec["mention"],(m for m in MARKS.finditer(plain) if m[1])))):
+        if seat.get("skill"):
+            end=match.end()
+            tail=plain[end+len(skill_catalog.label(seat["skill"])):]
+            plain=plain[:end]+" "+tail.lstrip(" ")
+    studio.save_run(db,dict(spec,action="mention",mode="shared",prompt=plain),gid,data,"",job["cwd"],{})
     db.execute("INSERT INTO studio_parts(job,run,position,role) VALUES(?,?,0,'lead')",(jid,gid))
 
 
@@ -258,7 +272,7 @@ def retry(api,db,directory,p):
             options.validate(seat["engine"],directory,seat.get("model",""),seat.get("reasoning_effort",""))
             data["steps"][i-1].pop("skip",None)
         for i,node in enumerate(data["steps"],1):
-            if i not in jobs and i not in todo:node["skip"]="本次未执行"
+            if i not in jobs and i not in todo and not node.get("not_needed"):node["skip"]="本次未执行"
         data.update(original=run["prompt"],todo=todo,search=search,
                     reuse={str(i):j["id"] for i,j in jobs.items() if i>0 and i not in todo})
         title="重试第 "+str(index)+" 步" if before else "继续第 "+str(index)+" 步"
@@ -285,7 +299,7 @@ def resume_stopped(api,db,directory,run,jid):
                    if i>0 and (j["status"]=="done" or j.get("reused"))}
     if data["steps"]:
         data["todo"]=[i for i,step in enumerate(data["steps"],1)
-                      if not step.get("skip") and str(i) not in data["reuse"]]
+                      if not step.get("skip") and not step.get("not_needed") and str(i) not in data["reuse"]]
     data.setdefault("original",run["prompt"])
     for i in data.get("todo",range(1,len(data["seats"])+1)):
         seat=data["seats"][i-1]
@@ -336,44 +350,24 @@ def progress(db,jid):
         if denied and node.get("access")=="edit":
             original=db.execute("SELECT * FROM jobs WHERE id=?",(job["id"],)).fetchone()
             runtime=bool(original and agy_review.runtime_denial(original))
-        stages.append(dict(**seat,step=index,denied=denied,retry=retry_steps,search=search,runtime=runtime,
+        output=node.get("not_needed") or job.get("output","")
+        verdict=""
+        if graph.get("receipts") and job.get("status")=="done":
+            output,_,marker=output.rstrip().rpartition("\n")
+            if node["phase"] in ("verify","retest"):
+                verdict="pass" if marker.strip(" *`\t").upper()=="HUB_CHECK: PASS" else "issues"
+        stages.append(dict(**seat,step=index,stage=node.get("phase","task"),verdict=verdict,
+          denied=denied,retry=retry_steps,search=search,runtime=runtime,
           reused=bool(job.get("reused")),route=("resume" if node.get("target") else "new") if job else "",access=node.get("access"),task=node.get("task",""),after=node.get("after",[]),
-          status=job.get("status","skipped" if node.get("skip") or not active else "pending"),
+          status=job.get("status","unneeded" if node.get("not_needed") else "skipped" if node.get("skip") or not active else "pending"),
           stop_state=job.get("stop_state",""),can_retry=bool(control["can_retry"] and
           job.get("status")=="cancelled" and not job.get("reused")),
           job=job.get("id",""),sid=job.get("sid",""),error=agy_review.RUNTIME_ERROR if runtime else node.get("skip") or job.get("error","")[:300],
-          output=workflow.compact(job.get("output",""),1500)))
+          output=workflow.compact(output,1500)))
     phase="planning" if not graph["steps"] else "working" if any(s["status"] in ("pending","queued","running") for s in stages) else "summary"
     if lead["status"]=="waiting":phase="waiting"
     return dict(run=run["id"],control=control,phase=phase if active else lead["status"],steps=stages,lead=jid,
                 summary_waiting=active and phase=="summary" and poly.coordinating(db,jid))
-
-
-def parse_plan(text,seats):
-    error="主助手未返回可执行的 @ 分工，未派发子任务。请明确每位助手的具体任务。"
-    clean=re.sub(r'^```(?:json)?\s*|\s*```$', '', text.strip(), flags=re.I)
-    try:doc=json.loads(clean)
-    except ValueError:raise ValueError(error) from None
-    items=doc.get("steps") if isinstance(doc,dict) and set(doc)=={"steps"} else None
-    if not isinstance(items,list) or len(items)!=len(seats):raise ValueError(error)
-    out=[]
-    for i,(item,seat) in enumerate(zip(items,seats),1):
-        if not isinstance(item,dict) or set(item)-{"session"}!={"id","task","after","access"}:raise ValueError(error)
-        task=item["task"]
-        after=item["after"]
-        if (type(item["id"])!=int or item["id"]!=i or not isinstance(task,str) or not 1<=len(task.strip())<=1800
-            or '\0' in task or item["access"] not in ("context","read","edit","native") or not isinstance(after,list)
-            or any(type(k)!=int or not 1<=k<=len(seats) or k==i for k in after)
-            or len(set(after))!=len(after)):raise ValueError(error)
-        session=item.get("session",0)
-        if type(session)!=int or session<0:raise ValueError(error)
-        out.append(dict(task=task.strip(),after=after,access=item["access"],session=session))
-    pending=set(range(1,len(out)+1))
-    while pending:
-        ready={i for i in pending if not pending.intersection(out[i-1]["after"])}
-        if not ready:raise ValueError("分工出现循环依赖，已停止派发")
-        pending-=ready
-    return out
 
 
 def plan_prompt(run,data):
@@ -393,12 +387,20 @@ def plan_prompt(run,data):
                "引用、否定或讨论功能不算新建要求。修订优先续用，无关工作、独立验证或无匹配时新建。并行不得共用会话。")
     else:
         route="无可选会话，session 填 0。"
-    prompt=("【Poly Hub · @ 分工】主助手只规划，不调用工具、不改文件、不执行子任务。按席位顺序每个 @ 恰好一步，同名不合并。\n"
-            '只返回严格 JSON {"steps":[{"id":1,"task":"任务与交付要求","after":[],"access":"native","session":0}]}。\n'
-            "after 列出必需的前序编号，复核依赖被核步骤，无依赖可并行。"
-            "access 默认 native，context/read/edit 仅标注分析、审阅、编辑，不改变权限。\n"
-            "保留必要材料，遵守用户的只读、隔离或禁止操作要求，勿增派助手、添加任务或扩大授权。"
-            "将修改、测试、交付等动作分配到对应步骤，含用户委托主助手的动作，无法分配须注明。仅按用户要求拆分自测。\n"
+    if any(s.get("skill") for s in data["seats"]):
+        route+="已选技能由系统按席位调用，task 只写任务与参数，勿添加或转述调用命令。"
+    correction="上次分工遗漏步骤。逐项检查独立验证及用户要求的修复与复测依赖。" if data.get("correction") else ""
+    prompt=("【Poly Hub · @ 分工】"+correction+"只规划，不调用工具、不改文件。按用户要求拆成可执行的步骤，最多 8 步。"
+            "seat 是材料中的席位编号，首次出现顺序与 @ 一致，不遗漏、不合并同名席位。同一席可重复，须依赖上次工作。\n"
+            '只返回严格 JSON {"steps":[{"id":1,"seat":1,"phase":"task","task":"任务与交付要求","after":[],"access":"native","session":0,"resume":0}]}。\n'
+            "id 从 1 连续编号。after 列出所需前序，独立工作可并行。resume 填需续接的同席前序步骤编号，"
+            "此时 session 填 0，其他情况 resume 填 0。access 默认 native，context/read/edit 仅标注分析、审阅、编辑，不改变权限。\n"
+            "phase 默认 task。要求独立验证时单列 verify，必须依赖被验产物且用新会话。"
+            "明确要求根据验证修复时，单列 fix 接收验证结果并续接开发步骤，再以 retest 复测修复结果。"
+            "例如开发、独立验证、修复、复测只点名一次时，四步 seat 都是 1，after 依次为 []、[1]、[2]、[3]，"
+            "resume 依次为 0、0、1、2。每个 task 只写该步职责，不把后续工作塞给前一步。\n"
+            "保留必要材料与用户限制，不增派助手、不添加未授权的工作。普通请求、否定、举例和仅自测不套用上例。"
+            "遵守只读、隔离、禁止操作等要求。"
             +route+"\n用户本轮原话："+run["prompt"])
     return poly_context.wrap(pack(material),prompt)
 
@@ -417,8 +419,12 @@ def delegate_prompt(run,data,i,jobs):
     untagged=original[tag.end():].strip() if tag and tag[1] else original
     if len(data["steps"])!=1 or step["task"] not in (original,untagged):
         content["完整请求仅供理解"]=original
-    duty=f"仅完成第 {i} 步。按用户授权使用原生能力，遵守只读等限制，不重复派发。报告结果、依据及未完成项。"
-    if content:return poly_context.wrap(pack(content),duty+"\n"+step["task"])
+    duty=f"你负责第 {i} 步，共 {len(data['steps'])} 步。完整执行本步列出的工作，后续步骤由主助手调度。遵守用户授权和限制，不重复派发。"
+    if data.get("receipts"):
+        duty+=mention_plan.instruction(step)
+    else:
+        duty+="报告结果、依据及未完成项。"
+    if content or data.get("receipts"):return poly_context.wrap(pack(content),duty+"\n"+step["task"])
     # A fresh delegate still needs an envelope for inflight.mark to attach
     # the native session before the harness returns its permanent ID.
     return poly_context.PREFIX+duty+poly_context.BOUNDARY+step["task"]
@@ -443,6 +449,8 @@ def enqueue(db,directory,lead,run,position,choice,prompt,access,session_id=""):
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(jid,choice["engine"],lead["project_id"],cwd,prompt,choice.get("model",""),
         choice.get("reasoning_effort",""),hs.now_iso(),os.getpid(),str(paths["logs"]/(jid+".log")),
         lead["extra_dirs_json"] if not internal else "[]",session_id))
+    if position>0 and choice.get("skill"):
+        db.execute("UPDATE jobs SET skill_json=? WHERE id=?",(pack(choice["skill"]),jid))
     db.execute("INSERT INTO studio_parts(job,run,position,role,selected) VALUES (?,?,?,?,?)",
         (jid,run["id"],position,role,"[]"))
     return jid
@@ -494,6 +502,40 @@ def claim_summary(db,lead,run,sid):
             delay=min(.7,delay*1.4)
 
 
+def plan_steps(db, directory, lead, run, data, execute_one):
+    # A correction runs in the same empty, tool-limited planning environment.
+    # Never retry a native action or put the rejected model output into instructions.
+    while True:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            ensure_active(db, lead["id"])
+            if groups.gate(db, run["id"]):
+                groups.park(db, lead["id"])
+                return
+            check_replies(db, data)
+            previous = job_list(db, run["id"]).get(-1)
+            if not previous:
+                prompt = plan_prompt(run, data)
+                planner = enqueue(db, directory, lead, run, -1, dict(lead), prompt, "context")
+        if not previous:
+            execute_one(directory, planner)
+        ensure_active(db, lead["id"])
+        plan = job_list(db, run["id"])[-1]
+        if plan["status"] != "done":
+            raise ValueError("主助手规划失败，未派发子任务。" + plan["error"][:250])
+        try:
+            return parse_plan(plan["output"], data["seats"], run["prompt"])
+        except mention_plan.MissingStages:
+            if data.get("correction"):
+                raise
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                ensure_active(db, lead["id"])
+                groups.archive_attempt(db, run["id"], plan["id"])
+                data["correction"] = True
+                publish(db, run, data)
+
+
 def execute(db,directory,lead,run,execute_one):
     """One supervising worker, with a separate normal job/CLI per delegate."""
     data=json.loads(run["context"])
@@ -501,21 +543,11 @@ def execute(db,directory,lead,run,execute_one):
     if data.get("steps"):
         steps=data["steps"]
         todo=set(data.get("todo",range(1,len(steps)+1)))
-        todo={i for i in todo if (i not in existing and not steps[i-1].get("skip")) or existing.get(i,{}).get("status")=="waiting"}
+        todo={i for i in todo if (i not in existing and not steps[i-1].get("skip") and not steps[i-1].get("not_needed")) or existing.get(i,{}).get("status")=="waiting"}
     else:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            ensure_active(db,lead["id"])
-            if groups.gate(db,run["id"]):
-                groups.park(db,lead["id"])
-                return
-            check_replies(db,data)
-            planner=enqueue(db,directory,lead,run,-1,dict(lead),plan_prompt(run,data),"context")
-        execute_one(directory,planner)
-        ensure_active(db,lead["id"])
-        plan=job_list(db,run["id"])[-1]
-        if plan["status"]!="done":raise ValueError("主助手规划失败，未派发子任务。"+plan["error"][:250])
-        steps=data["steps"]=parse_plan(plan["output"],data["seats"])
+        steps=plan_steps(db,directory,lead,run,data,execute_one)
+        if not steps:return
+        mention_plan.bind(data,steps)
         mention_routes.resolve(db,lead,run,data,steps)
         todo=set(range(1,len(steps)+1))
     running={}
@@ -534,6 +566,7 @@ def execute(db,directory,lead,run,execute_one):
                     groups.park(db,lead["id"])
                     return
                 for i in ([] if paused else sorted(todo)):
+                    if i not in todo:continue
                     step=steps[i-1]
                     seat=data["seats"][i-1]
                     deps=step["after"]
@@ -546,7 +579,13 @@ def execute(db,directory,lead,run,execute_one):
                         step["skip"]="前序步骤未完成，已跳过"
                         todo.remove(i)
                         continue
-                    if any(k not in jobs or jobs[k]["status"]!="done" for k in deps):continue
+                    if any(k not in jobs or jobs[k]["status"]!="done" or k in running.values() for k in deps):continue
+                    clean=mention_plan.clean_review_tail(steps,jobs,i)
+                    if clean and set(clean)<=todo:
+                        for n in clean:
+                            steps[n-1]["not_needed"]="独立验证通过，无需修复或复测"
+                            todo.remove(n)
+                        continue
                     access=step["access"]
                     if len(running)+len(launch)>=4:break
                     if i in jobs:
@@ -556,6 +595,11 @@ def execute(db,directory,lead,run,execute_one):
                             raise ValueError("步骤已变化，请先核对")
                     else:
                         sid=""
+                        if step.get("resume"):
+                            source=jobs[step["resume"]]
+                            if not source["sid"] or source["engine"]!=seat["engine"]:
+                                raise ValueError(f"第 {i} 步缺少可核实的前序会话，未改派")
+                            step["target"]=source["engine"]+":"+source["sid"]
                         if step.get("target"):
                             engine,pinned=poly.split(step["target"])
                             if poly.session_busy(db,engine,pinned,lead["id"]):
@@ -590,8 +634,10 @@ def execute(db,directory,lead,run,execute_one):
     for i,step in enumerate(steps,1):
         j=jobs.get(i,{})
         ok=j.get("status")=="done"
-        results.append(dict(步骤=i,助手=data["seats"][i-1]["engine"],分工=step["task"],沿用已有结果=bool(j.get("reused")),状态=j.get("status","skipped"),
-            结果=workflow.compact(j["output"],4500) if ok else step.get("skip") or j.get("error","")[:400]))
+        results.append(dict(步骤=i,阶段=step.get("phase","task"),助手=data["seats"][i-1]["engine"],分工=step["task"],沿用已有结果=bool(j.get("reused")),状态=j.get("status","unneeded" if step.get("not_needed") else "skipped"),
+            结果=workflow.compact(j["output"],4500) if ok else step.get("not_needed") or step.get("skip") or j.get("error","")[:400]))
+        if not ok and j.get("output"):
+            results[-1]["未通过的证据"]=workflow.compact(j["output"],1500)
     if not any(j["状态"]=="done" for j in results):raise ValueError("本轮协作未取得有效结果，请展开各步骤查看原因")
     return results
 
@@ -607,3 +653,36 @@ def _wait_for_retry(db,run,lead):
             groups.park(db,lead)
             return True
     return False
+
+
+def completion_error(db, jid, sid, output):
+    """Validate receipts inside the same transaction as job and conversation completion."""
+    run = part(db, jid)
+    if not run or run["part_role"] not in ("lead", "delegate"):
+        return ""
+    graph = json.loads(run["context"])
+    if not graph.get("receipts"):
+        return ""
+    jobs = job_list(db, run["id"])
+    steps = graph["steps"]
+    if run["part_role"] == "lead":
+        missing = [str(i) for i in range(1, len(steps)+1)
+                   if jobs.get(i, {}).get("status") != "done" and not steps[i-1].get("not_needed")]
+        if missing:
+            return "协作未完成，第 " + "、".join(missing) + " 步未通过或未执行。请展开步骤查看证据。"
+        return ""
+    pos = run["position"]
+    step = steps[pos-1]
+    if step["phase"] in ("verify", "retest"):
+        engine = jobs[pos]["engine"]
+        if not sid:
+            return "缺少独立验证的原生会话标识，未确认验证结果"
+        key = engine + ":" + sid
+        if not step.get("target") and poly.member(db, key):
+            return "独立验证返回了已有会话，未确认验证结果"
+        for i, job in jobs.items():
+            if i <= 0 or i == pos or job["engine"] != engine:
+                continue
+            if steps[i-1]["phase"] in ("task", "fix") and job["sid"] == sid:
+                return "验证与开发使用同一原生会话，未确认独立性"
+    return mention_plan.receipt_error(graph, pos, output)

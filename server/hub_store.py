@@ -101,6 +101,7 @@ _COLUMNS = {
         ("worker_pid", "INTEGER DEFAULT NULL"),
         ("stop_state", "TEXT NOT NULL DEFAULT ''"),
         ("stop_requested_at", "REAL NOT NULL DEFAULT 0"),
+        ("skill_json", "TEXT NOT NULL DEFAULT ''"),
         ("permission_mode", "TEXT NOT NULL DEFAULT ''"),
         ("native_json", "TEXT NOT NULL DEFAULT ''"),
         ("round_no", "INTEGER DEFAULT 0"),
@@ -526,6 +527,8 @@ def writer_conflict(path, sid):
 
 def row_to_job(row: sqlite3.Row) -> dict:
     job = row_to_task(row)
+    skill = job.pop("skill_json", "")
+    if skill:job["skill"] = json.loads(skill)
     native = job.pop("native_json", "")
     if native and json.loads(native).get("phase") not in ("input","answered"):
         state = json.loads(native)

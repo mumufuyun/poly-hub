@@ -15,7 +15,10 @@
           "task",
           "after",
           "access",
-          "session"
+          "session",
+          "seat",
+          "phase",
+          "resume"
         ],
         "properties": {
           "id": {
@@ -41,9 +44,30 @@
           },
           "session": {
             "type": "integer"
+          },
+          "seat": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "task",
+              "verify",
+              "fix",
+              "retest"
+            ]
+          },
+          "resume": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 7
           }
         }
-      }
+      },
+      "minItems": 1,
+      "maxItems": 8
     }
   }
 }

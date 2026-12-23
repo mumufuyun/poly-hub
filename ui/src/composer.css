@@ -284,3 +284,28 @@
 .run-toggle[data-waiting] .run-caption {display:none}
 .run-toggle[data-waiting]::after {content:attr(data-waiting);color:var(--amber);flex:1;text-align:left}
 .run-toggle[data-waiting]>svg:last-child {order:1}
+
+/* The picker shares the composer, without adding another permanent toolbar. */
+#skill-list {
+  position:fixed; z-index:101; width:min(360px,calc(100vw - 12px)); overflow:auto;
+  padding:5px; background:var(--surface); border:1px solid var(--border);
+  border-radius:14px; box-shadow:0 6px 24px #0002; overscroll-behavior:contain;
+}
+#skill-list .skill-owner,#skill-list .skill-status {
+  display:flex; align-items:center; gap:6px; padding:6px 10px; color:var(--sub); font-size:12px;
+}
+#skill-list button {
+  display:grid; width:100%; gap:2px 8px; grid-template-columns:minmax(0,1fr) auto;
+  align-items:center; text-align:left; padding:7px 10px; border-radius:9px; font-size:13px;
+}
+#skill-list button[aria-selected=true] { background:var(--accent-bg); color:var(--brand); }
+#skill-list button:hover { background:var(--hover); }
+#skill-list small,#skill-list button span:nth-child(3) { color:var(--sub); font-size:12px; }
+#skill-list button span:nth-child(3) { grid-column:1/-1; }
+.composer .at-chips .skill-chip { width:auto; max-width:210px; min-height:23px; padding:2px 7px; }
+.composer .mention-chip .skill-chip { background:var(--surface); border-radius:10px; }
+.composer .at-chips .skill-chip:hover { color:var(--ink); background:var(--hover); }
+.composer .at-chips:has(.skill-chip) { flex-wrap:wrap; max-height:120px; overflow:auto; }
+.composer .mention-chip:has(.skill-chip) { max-width:100%; }
+.composer .mention-chip .skill-chip { min-width:0; flex-shrink:1; }
+.composer .skill-chip svg { flex:none; }

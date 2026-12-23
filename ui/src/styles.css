@@ -1131,6 +1131,7 @@ dialog footer { flex-wrap: wrap; justify-content: flex-end; padding-top: 4px; }
 .at-row small {flex:none}
 .at-row .running {color:var(--brand)}
 .at-progress .at-row .done {color:var(--green)}
+.at-progress .at-row .issues {color:var(--sub)}
 .at-progress small.failed {color:var(--red)}
 #stream .at-progress .at-extra {background:none;border:0;margin:1px 0 0 24px;padding:0}
 #stream .at-extra>summary,.at-progress .at-retry {width:fit-content;font-size:12px;color:var(--muted);padding:3px 0;min-height:23px}
