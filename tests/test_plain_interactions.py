@@ -195,6 +195,20 @@ class PlainInteractions(TestCase):
         self.assertEqual(replies[0]["result"],{"action":"accept","content":{"name":"demo.txt"}})
         self.assertEqual(replies[1]["result"],{"scope":"turn","permissions":permissions})
 
+    def test_mcp_empty_schema_elicitation_prompts_confirm_and_returns_empty_object(self):
+        requests = [self.request(1,"mcpServer/elicitation/request",turnId=None,mode="form",
+                                 serverName="cua_repl",message='Allow Computer Use to use "Google Chrome"?',
+                                 requestedSchema={"type":"object","properties":{}}),
+                    self.request(2,"mcpServer/elicitation/request",turnId=None,mode="form",
+                                 serverName="cua_repl",message='Allow Computer Use to use "Safari"?',
+                                 requestedSchema={"type":"object","properties":{}})]
+        rc,job,cards,replies = self.exchange(requests,[("yes",""),("no","")])
+        self.assertEqual((rc,job["status"]),(0,"done"))
+        self.assertEqual([c["kind"] for c in cards],["confirm","confirm"])
+        self.assertNotIn("JSON Schema",cards[0]["detail"])
+        self.assertEqual(replies[0]["result"],{"action":"accept","content":{}})
+        self.assertEqual(replies[1]["result"],{"action":"decline"})
+
     def test_other_turn_cannot_request_approval(self):
         req = self.request(1,"item/commandExecution/requestApproval",command="pwd",turnId="previous")
         rc,job,_,replies = self.exchange([req],[])

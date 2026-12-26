@@ -6,6 +6,7 @@ import json,os,re,time,uuid
 import hub_store as hs
 import group_control as groups
 import agy_review
+import live_input
 import mention_routes, mention_plan, skill_catalog
 from mention_plan import parse_plan
 import runtime_options as options
@@ -14,6 +15,9 @@ import poly,poly_context,workflow,workspaces,dialogue
 KEY="mention_preferences_v1"
 NAMES={"codex":"codex","antigravity":"agy","agy":"agy","kimi":"kimi","kimi code":"kimi",
        "deepseek":"deepseek","deepseek harness":"deepseek","dsh":"deepseek"}
+PLAN_CONFIRM="确认执行该方案"
+PLAN_AFFIRMATIVES={PLAN_CONFIRM,"确认","确认执行","同意","可以","行","好的","开始","开始执行","ok","yes","y"}
+ENGINE_LABELS={"codex":"Codex","agy":"Antigravity","kimi":"Kimi","deepseek":"DeepSeek"}
 # This must agree with ui/src/mentions.ts, including unfinished code while typing.
 MARKS=re.compile(r'```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|``(?:[^`\n]|`(?!`))*(?:``|(?=\n|$))|`[^`\n]*(?:`|(?=\n|$))|(?:https?://|www\.)[^\s，。\u3000\u00a0]+|(?<![a-z0-9_./+%\\@＠-])[@＠](antigravity|agy|codex|kimi(?: code)?|deepseek(?: harness)?|dsh)(?![a-z0-9_@＠/-]|\.[a-z0-9])',re.I|re.ASCII)
 MAX=8
@@ -384,25 +388,91 @@ def plan_prompt(run,data):
     if choices:
         material["会话"]=list(choices.values())
         route=("session 仅填本席可选编号或 0（新建）。服从指定、续用及用户明确要求，标题仅供匹配，"
-               "引用、否定或讨论功能不算新建要求。修订优先续用，无关工作、独立验证或无匹配时新建。并行不得共用会话。")
+               "并行步骤不得共用同一会话。")
     else:
         route="无可选会话，session 填 0。"
     if any(s.get("skill") for s in data["seats"]):
         route+="已选技能由系统按席位调用，task 只写任务与参数，勿添加或转述调用命令。"
-    correction="上次分工遗漏步骤。逐项检查独立验证及用户要求的修复与复测依赖。" if data.get("correction") else ""
-    prompt=("【Poly Hub · @ 分工】"+correction+"只规划，不调用工具、不改文件。按用户要求拆成可执行的步骤，最多 8 步。"
-            "seat 是材料中的席位编号，首次出现顺序与 @ 一致，不遗漏、不合并同名席位。同一席可重复，须依赖上次工作。\n"
+    feedback=data.get("plan_feedback") or []
+    revision=""
+    if feedback:
+        material["上一版方案与用户修改意见"]=feedback[-4:]
+        revision="用户对上一版方案提出了修改意见，请严格按用户最新意见重新调整分工方案。"
+    prompt=("【Poly Hub · @ 分工】"+revision+"只规划，不调用工具、不改文件。请自主理解用户本轮自然语言需求，拆成清晰可执行的步骤（1 至 8 步）。\n"
+            "seat 是材料中的席位编号（1 至 N），每个被 @ 到的席位都必须分配至少一步；步骤先后与并行关系完全由你根据任务逻辑自主决定。\n"
             '只返回严格 JSON {"steps":[{"id":1,"seat":1,"phase":"task","task":"任务与交付要求","after":[],"access":"native","session":0,"resume":0}]}。\n'
-            "id 从 1 连续编号。after 列出所需前序，独立工作可并行。resume 填需续接的同席前序步骤编号，"
-            "此时 session 填 0，其他情况 resume 填 0。access 默认 native，context/read/edit 仅标注分析、审阅、编辑，不改变权限。\n"
-            "phase 默认 task。要求独立验证时单列 verify，必须依赖被验产物且用新会话。"
-            "明确要求根据验证修复时，单列 fix 接收验证结果并续接开发步骤，再以 retest 复测修复结果。"
-            "例如开发、独立验证、修复、复测只点名一次时，四步 seat 都是 1，after 依次为 []、[1]、[2]、[3]，"
-            "resume 依次为 0、0、1、2。每个 task 只写该步职责，不把后续工作塞给前一步。\n"
-            "保留必要材料与用户限制，不增派助手、不添加未授权的工作。普通请求、否定、举例和仅自测不套用上例。"
-            "遵守只读、隔离、禁止操作等要求。"
+            "id 从 1 连续编号；after 列出依赖的前序步骤编号（可并行时填 []）；同一席位若有多个步骤，后一步须依赖前一步，"
+            "需续接同席前序会话时 resume 填对应前序步骤编号且 session 填 0，否则 resume 填 0。"
+            "access 默认 native（仅作备注，context/read/edit 不改变原生权限）；phase 默认 task。\n"
+            "保留必要材料与用户限制，不增派未 @ 到的助手、不添加未授权的工作。"
             +route+"\n用户本轮原话："+run["prompt"])
     return poly_context.wrap(pack(material),prompt)
+
+
+def needs_confirmation(data,steps):
+    return len(data["seats"])>=2 or len(steps)>=2
+
+
+def format_plan_preview(data,steps):
+    seats=data["seats"]
+    threads=data.get("threads",[])
+    lines=[f"主助手规划了共 {len(steps)} 步协作方案（点击「{PLAN_CONFIRM}」开始派发，或直接在下方输入修改意见让主助手调整）：",""]
+    for pos,step in enumerate(steps,1):
+        seat=seats[step["seat"]-1]
+        label=ENGINE_LABELS.get(seat["engine"],seat["engine"])
+        meta=[]
+        if step["after"]:
+            meta.append("依赖第 "+"、".join(map(str,step["after"]))+" 步")
+        else:
+            meta.append("并行" if len(steps)>1 else "独立执行")
+        if step.get("resume"):
+            meta.append(f"续接第 {step['resume']} 步会话")
+        else:
+            thread_idx=seat.get("pin",step.get("session",0))
+            if thread_idx and 1<=thread_idx<=len(threads):
+                title=threads[thread_idx-1].get("label","").strip()
+                meta.append(f"续用会话「{title}」" if title else "续用已有会话")
+            else:
+                meta.append("新建会话")
+        if seat.get("skill"):
+            meta.append("技能："+seat["skill"]["name"])
+        lines.append(f"{pos}. [{label}]（{' · '.join(meta)}）")
+        lines.append("   "+step["task"])
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def confirm_plan(db,lead,run,data,steps):
+    detail=format_plan_preview(data,steps)
+    answer=live_input.ask(db,lead["id"],"请确认编排方案",detail,options=[PLAN_CONFIRM],kind="ask",fixed=False)
+    if answer is None:
+        raise ValueError("已取消本次编排，未派发子任务")
+    text=answer.strip()
+    if text in PLAN_AFFIRMATIVES or text.lower() in PLAN_AFFIRMATIVES:
+        return True,""
+    return False,text
+
+
+def _planner_error(db,plan):
+    err=(plan.get("error") or "").strip()
+    if err and not err.startswith("进程退出码"):
+        return err[:250]
+    row=db.execute("SELECT log_path FROM jobs WHERE id=?",(plan["id"],)).fetchone()
+    if row and row[0]:
+        try:
+            for line in reversed(Path(row[0]).read_text(encoding="utf-8",errors="replace").splitlines()[-80:]):
+                try:event=json.loads(line)
+                except ValueError:continue
+                if not isinstance(event,dict):continue
+                if event.get("type")=="turn.failed":
+                    msg=((event.get("error") or {}).get("message") or "").strip()
+                    if msg:return msg[:250]
+                if event.get("type")=="error":
+                    msg=str(event.get("message") or "").strip()
+                    if msg and not msg.startswith("Reconnecting"):return msg[:250]
+        except OSError:
+            pass
+    return err[:250]
 
 
 def delegate_prompt(run,data,i,jobs):
@@ -503,8 +573,9 @@ def claim_summary(db,lead,run,sid):
 
 
 def plan_steps(db, directory, lead, run, data, execute_one):
-    # A correction runs in the same empty, tool-limited planning environment.
-    # Never retry a native action or put the rejected model output into instructions.
+    # Planning runs in an empty, tool-limited directory; multi-step or
+    # multi-assistant plans are confirmed (or revised with user feedback)
+    # before any delegate starts.
     while True:
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -522,18 +593,21 @@ def plan_steps(db, directory, lead, run, data, execute_one):
         ensure_active(db, lead["id"])
         plan = job_list(db, run["id"])[-1]
         if plan["status"] != "done":
-            raise ValueError("主助手规划失败，未派发子任务。" + plan["error"][:250])
-        try:
-            return parse_plan(plan["output"], data["seats"], run["prompt"])
-        except mention_plan.MissingStages:
-            if data.get("correction"):
-                raise
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                ensure_active(db, lead["id"])
-                groups.archive_attempt(db, run["id"], plan["id"])
-                data["correction"] = True
-                publish(db, run, data)
+            raise ValueError("主助手规划失败，未派发子任务。" + _planner_error(db, plan))
+        steps = parse_plan(plan["output"], data["seats"], run["prompt"])
+        if not needs_confirmation(data, steps):
+            return steps
+        ok, feedback = confirm_plan(db, lead, run, data, steps)
+        if ok:
+            return steps
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            ensure_active(db, lead["id"])
+            groups.archive_attempt(db, run["id"], plan["id"])
+            history = list(data.get("plan_feedback") or [])
+            history.append(dict(方案=steps, 修改意见=feedback))
+            data["plan_feedback"] = history[-4:]
+            publish(db, run, data)
 
 
 def execute(db,directory,lead,run,execute_one):

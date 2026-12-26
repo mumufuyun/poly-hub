@@ -6,16 +6,13 @@ Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions toget
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
 
-## 2.10.0 on main
+## 2.11.0 on main
 
-Type `/` in a new message or reply to search the active assistant’s local skills by name or description. Use the arrow keys to move, Enter or Tab to select, and Esc to close the menu. Click × on a selection to remove it.
+- **Natural-language `@` orchestration redesign & plan confirmation loop.** Removed brittle keyword regex heuristics, rigid phase state-machine blocks, and magic receipt checks from natural-language `@` plans, keeping only structural and safety invariants (valid JSON, acyclic DAG, no uninvited assistants). The lead assistant autonomously plans parallelism, ordering and roles. Multi-assistant or multi-step plans display an interactive confirmation card before dispatch where you can confirm, type revision feedback to replan, or cancel; single-assistant single-step requests run directly.
+- **Empty-schema native MCP confirmation fix.** Native MCP elicitations with `properties: {}` now render as a standard confirmation dialog and reply with `{}` instead of falling back to a raw JSON input box.
+- **Included from 2.10.0.** Type `/` in a new message or reply to search local skills per `@` mention and manage selections inline.
 
-- **Choose a skill per mention.** Select `@Codex`, type `/` and pick a skill. Add `@Kimi` and choose another skill for the next task. Repeated mentions of the same assistant keep their own selections.
-- **Assign several steps with one mention.** Try “Implement a directory picker, have @Codex independently verify it, then fix the issues and retest.” The verification starts in a separate session by default. Fixes can return to the developer’s session.
-
-The native assistant handles skill execution and permissions. A selection applies to the first step for that mention. The menu also offers `/mention`, `/models` and, when available, `/workflow`.
-
-[Build or preview from source](#build-from-source) to try these features. The offline preview uses simulated skills and results. The 2.9.1 downloads below predate both changes.
+[Build or preview from source](#build-from-source) to try these features. The offline preview uses simulated skills and results. The 2.9.1 downloads below predate these changes.
 
 ## Try 2.9.1
 

@@ -28,6 +28,7 @@ class Coordination(TestCase):
                     dict(id=3,task="复核前两步",after=[1,2],access="read")]
         self.failing=None
         self.patch(worker,'build_command',side_effect=self.fake)
+        self.patch(mentions,'confirm_plan',return_value=(True,""))
     def patch(self,obj,key,**kw):
         p=mock.patch.object(obj,key,**kw)
         self.addCleanup(p.stop)

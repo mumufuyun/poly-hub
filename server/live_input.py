@@ -125,11 +125,31 @@ def sensitive(spec):
     return bool(spec.get("writeOnly") or spec.get("isSecret") or spec.get("format") in ("password","secret")
                 or any(sensitive(x) for x in spec.values()))
 
+def empty_object_schema(schema):
+    if not isinstance(schema,dict) or sensitive(schema):return False
+    if schema.get("type","object")!="object":return False
+    props=schema.get("properties")
+    if props is not None and (not isinstance(props,dict) or len(props)>0):return False
+    if schema.get("required") or schema.get("minProperties"):return False
+    if any(k in schema for k in ("oneOf","anyOf","allOf","$ref","patternProperties")):return False
+    if isinstance(schema.get("additionalProperties"),dict):return False
+    return True
+
 def form(db,jid,p,source,*,allow_text=False):
     """Resolve all supported questions in order before replying to the original request."""
     schema=p.get("requestedSchema") or {}
     if sensitive(schema):raise ValueError("请在原助手中输入敏感内容")
     if p.get("mode","form")!="form" or not isinstance(schema,dict):return None
+    if empty_object_schema(schema):
+        message=p.get("message") or p.get("description") or "原生助手请求确认"
+        if p.get("serverName"):
+            question="确认原生 MCP 授权？"
+            detail="服务：%s\n%s"%(source,message)
+        else:
+            question="确认原生请求？"
+            detail="%s\n%s"%(source,message) if source else str(message)
+        ok=ask(db,jid,question,detail,kind="confirm",scope="once")
+        return {"action":"accept","content":{}} if ok else {"action":"decline"}
     props=schema.get("properties") or {}
     if not isinstance(props,dict) or not 1<=len(props)<=20:return None
     fields=[]

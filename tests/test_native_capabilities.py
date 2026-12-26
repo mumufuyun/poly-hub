@@ -148,6 +148,28 @@ class Capabilities(TestCase):
         with mock.patch.object(codex_rpc,"ask",return_value='季度报告'):
             self.assertEqual(x.request('mcpServer/elicitation/request',params),
                              {'action':'accept','content':{'title':'季度报告'}})
+
+    def test_mcp_empty_schema_elicitation_uses_confirm_dialog(self):
+        x=object.__new__(codex_rpc.Session)
+        x.sid='s';x.turn='t';x.db=self.db;x.jid='j';x.denied=False;x.items={}
+        params=dict(threadId='s',turnId=None,serverName='cua_repl',mode='form',
+                    message='Allow Computer Use to use "Google Chrome"?',
+                    requestedSchema={'type':'object','properties':{}})
+        with mock.patch.object(live_input,"ask",return_value=True) as ask:
+            self.assertEqual(x.request('mcpServer/elicitation/request',params),
+                             {'action':'accept','content':{}})
+            ask.assert_called_once()
+            self.assertEqual(ask.call_args.kwargs.get('kind'),'confirm')
+            self.assertIn('cua_repl',ask.call_args.args[3])
+            self.assertNotIn('JSON Schema',ask.call_args.args[3])
+        with mock.patch.object(live_input,"ask",return_value=None):
+            self.assertEqual(x.request('mcpServer/elicitation/request',params),
+                             {'action':'decline'})
+        constrained=dict(params,requestedSchema={'type':'object','properties':{},'minProperties':1})
+        with mock.patch.object(codex_rpc,"ask",return_value='{"ok":true}') as ask:
+            self.assertEqual(x.request('mcpServer/elicitation/request',constrained),
+                             {'action':'accept','content':{'ok':True}})
+            self.assertEqual(ask.call_args.kwargs.get('kind'),'ask')
     def test_feishu_host_priority_and_network_guard(self):
         url="https://sample.feishu.cn/docx/ExampleDoc123456"
         docs=[dict(url=url,revision=4,title="问卷",text="问题")]

@@ -1,22 +1,25 @@
-"""One @ can cover several ordered jobs. No real account or application data."""
+"""Natural-language @ orchestration invariants & interactive plan confirmation/revision."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
+import time
 from unittest import TestCase, mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"server"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import test_mentions
 import bridge
+import live_input
 import mention_plan
 import mentions
 import poly
 import worker
 
-REQUEST = "先开发目录选择器，请 @Codex 单独做一轮验证测试，然后修复发现的问题并复测。"
+_REAL_CONFIRM_PLAN = mentions.confirm_plan
 
 
 def cycle():
-    return [dict(id=i, seat=1, phase=phase, after=[] if i == 1 else [i-1],
+    return [dict(id=i, seat=1, phase=phase, after=[] if i == 1 else [i - 1],
                  access=access, task=task, session=0, resume=resume)
             for i, (phase, task, access, resume) in enumerate([
                 ("task", "实现示例", "edit", 0),
@@ -25,14 +28,14 @@ def cycle():
                 ("retest", "复测", "read", 2)], 1)]
 
 
-def parse(steps, prompt=REQUEST, count=1):
-    return mentions.parse_plan(json.dumps(dict(steps=steps)), [dict(engine="codex")]*count, prompt)
+def parse(steps, prompt="", count=1):
+    return mentions.parse_plan(json.dumps(dict(steps=steps)), [dict(engine="codex")] * count, prompt)
 
 
 class Stages(TestCase):
-    def test_reject_unbound_mixed_or_missing_seats(self):
-        for patch in [dict(seat=True), dict(seat=0), dict(seat=2), dict(engine='agy'),
-                      dict(resume=False), dict(phase='publish'), dict(after=[99]), dict(after=[True])]:
+    def test_structural_and_security_invariants(self):
+        for patch in [dict(seat=True), dict(seat=0), dict(seat=2), dict(engine="agy"),
+                      dict(resume=False), dict(phase="publish"), dict(after=[99]), dict(after=[True])]:
             steps = cycle()
             steps[0].update(patch)
             with self.assertRaises(ValueError, msg=str(patch)):
@@ -40,54 +43,63 @@ class Stages(TestCase):
         steps = cycle()
         with self.assertRaises(ValueError):
             parse(steps, count=2)
-        del steps[1]["seat"]
+        steps = [dict(cycle()[0], id=i, after=[i - 1] if i > 1 else []) for i in range(1, 10)]
         with self.assertRaises(ValueError):
             parse(steps)
-        steps = [dict(cycle()[0], id=i, after=[i-1] if i > 1 else []) for i in range(1, 10)]
-        with self.assertRaises(ValueError):
-            parse(steps, "")
 
-    def test_only_same_seat_dependencies_may_resume(self):
-        for index, patch in [(1, dict(after=[])), (1, dict(resume=1)), (2, dict(resume=2)),
-                             (2, dict(after=[1])), (3, dict(resume=3)), (3, dict(after=[2])),
-                             (2, dict(session=1)), (1, dict(after=[4]))]:
+    def test_same_seat_dependency_and_resume_invariants(self):
+        for index, patch in [(1, dict(after=[])), (2, dict(session=1)), (1, dict(after=[4]))]:
             steps = cycle()
             steps[index].update(patch)
             with self.assertRaises(ValueError, msg=str(patch)):
                 parse(steps)
+        # Resume must target the same seat.
         steps = cycle()
         steps[1]["seat"] = 2
+        steps[3]["seat"] = 2
+        self.assertEqual([s["seat"] for s in parse(steps, count=2)], [1, 2, 1, 2])
+        steps[2]["resume"] = 2  # seat 1 resuming seat 2 -> invalid
         with self.assertRaises(ValueError):
             parse(steps, count=2)
-        steps[3]["seat"] = 2
-        self.assertEqual([s["seat"] for s in parse(steps, count=2)], [1,2,1,2])
-        steps[2]["resume"] = 0
-        self.assertEqual(parse(steps, count=2)[2]["resume"], 1)
-        with self.assertRaises(ValueError):
-            parse(steps[:-1], count=2)
 
-    def test_omission_guard_and_no_inference_from_quoted_material(self):
-        old = [dict(id=1, task="开发、独立验证、修复", after=[], access="native")]
-        for prompt in [REQUEST, REQUEST+"不要发布。", "@Codex 开发后独立验证再修复。",
-                       "Implement it, have @Codex independently verify and fix issues."]:
-            with self.assertRaises(mention_plan.MissingStages):
-                parse(old, prompt)
-        for prompt in ["@Codex 不要独立验证，只解释代码。", "@Codex 只做一次自测。",
-                       "@Codex 说明“独立验证再修复”的含义", "@Codex 分析 `独立验证再修复`"]:
-            self.assertEqual(len(parse(old, prompt)), 1)
-        with self.assertRaises(ValueError):
-            parse(cycle(), "@Codex 独立验证，不要修复")
+    def test_natural_language_plans_are_not_blocked_by_brittle_rules(self):
+        # 1. Parallel independent review across 4 assistants with phase="task".
+        parallel_review = [dict(id=i, seat=i, phase="task", after=[], access="read",
+                                task="独立评审架构、前端交互与后端实现", session=0, resume=0)
+                           for i in range(1, 5)]
+        for prompt in [
+            "@Codex @Antigravity @Kimi @DeepSeek 你们四个同时独立 review 一下目前 poly hub 的架构设计，前端交互和后端实现，并给出你们评估建议和改进意见。",
+            "@Codex @Antigravity @Kimi @DeepSeek 你们四个对目前 poly hub 的后端实现做独立 review，并给出修复建议。",
+        ]:
+            self.assertEqual(len(parse(parallel_review, prompt, count=4)), 4)
 
-    def test_evidence_is_required_and_unambiguous(self):
-        graph = dict(receipts=True, steps=parse(cycle()))
-        for answer in ("PASS", "HUB_CHECK: PASS", "无结论", "HUB_BLOCKED: 权限\nHUB_CHECK: PASS",
-                       "冲突\nHUB_CHECK: FAIL\nHUB_CHECK: PASS", "未运行\nHUB_STEP: DONE"):
-            self.assertTrue(mention_plan.receipt_error(graph, 2, answer), answer)
-        fail = "边界用例报错\nHUB_CHECK: FAIL"
-        self.assertFalse(mention_plan.receipt_error(graph, 2, fail))
-        self.assertTrue(mention_plan.receipt_error(graph, 4, fail))
-        self.assertTrue(mention_plan.receipt_error(graph, 3, "稍后修复"))
-        self.assertFalse(mention_plan.receipt_error(graph, 4, "用例通过\n**HUB_CHECK: PASS**"))
+        # 2. Lead model may reorder seats based on logical order (@Codex @Kimi -> Kimi first, Codex second).
+        reordered = [
+            dict(id=1, seat=2, task="先调研方案", after=[], access="read"),
+            dict(id=2, seat=1, task="基于调研实现", after=[1], access="edit"),
+        ]
+        parsed = parse(reordered, "@Codex @Kimi 先让 Kimi 调研，再让 Codex 实现", count=2)
+        self.assertEqual([s["seat"] for s in parsed], [2, 1])
+
+        # 3. Harmless extra metadata fields (e.g., title/reason) and markdown prose wrapper are tolerated.
+        wrapped = '规划如下：\n```json\n' + json.dumps(dict(steps=[
+            dict(id=1, seat=1, task="审阅并修复", after=[], title="审阅", reason="用户要求")
+        ])) + '\n```'
+        parsed = mentions.parse_plan(wrapped, [dict(engine="codex")], "")
+        self.assertEqual(parsed[0]["access"], "native")
+        self.assertEqual(parsed[0]["phase"], "task")
+
+        # 4. Fix without forced retest is allowed when the model/user chose it.
+        no_retest = [
+            dict(id=1, seat=1, phase="task", task="审阅问题", after=[], access="read"),
+            dict(id=2, seat=1, phase="fix", task="直接修复", after=[1], access="edit", resume=1),
+        ]
+        self.assertEqual(len(parse(no_retest, "@Codex 审阅并修复")), 2)
+
+        # 5. Natural-language outputs without magic HUB_STEP/HUB_CHECK tags are never rejected.
+        graph = dict(steps=parse(cycle()))
+        self.assertEqual(mention_plan.receipt_error(graph, 2, "已完整审阅全部代码，建议优化三处。"), "")
+        self.assertEqual(mention_plan.receipt_error(graph, 3, "未执行线上部署（仅本地修改），测试全部通过。"), "")
 
 
 class StagedRun(TestCase):
@@ -96,146 +108,194 @@ class StagedRun(TestCase):
         f.setUp()
         self.addCleanup(f.doCleanups)
         f.steps = cycle()
-        self.output = ["开发产物 A\nHUB_STEP: DONE", "缺陷 B\nHUB_CHECK: FAIL",
-                       "修复记录 C\nHUB_STEP: DONE", "复测证据 D\nHUB_CHECK: PASS"]
+        self.output = ["开发产物 A", "发现 1 个边界问题 B", "已修复问题 C", "复测全部通过 D"]
         self.ids = ["dev", "review", "dev", "review"]
         self.plans = []
         self.history = {}
         f.patch(worker, "build_command", side_effect=self.fake)
-        f.patch(bridge, "exact_session", side_effect=lambda eng, sid, db: dict(f.s, id=sid, key=eng+":"+sid))
+        f.patch(bridge, "exact_session", side_effect=lambda eng, sid, db: dict(f.s, id=sid, key=eng + ":" + sid))
         f.patch(poly, "snapshot", side_effect=self.snapshot)
 
     def snapshot(self, api, db, key):
         if key == "codex:abc":
-            return self.f.s, [["上一轮问题","上一轮回答"]]
+            return self.f.s, [["上一轮问题", "上一轮回答"]]
         sid = key.split(":")[1]
         return dict(self.f.s, id=sid, key=key), self.history.get(sid, [])
 
     def fake(self, **kw):
         cmd, error = self.f.fake(**kw)
         if "【Poly Hub · @ 分工】" in kw["prompt"] and self.plans:
-            cmd[-8] = json.dumps(dict(steps=self.plans.pop(0)))
+            cmd[-8] = json.dumps(dict(steps=self.plans.pop(0)), ensure_ascii=False)
         n = int(cmd[-6])
         if n:
-            answer = self.output[n-1]
-            sid = self.ids[n-1]
+            answer = self.output[n - 1]
+            sid = self.ids[n - 1]
             cmd[-8], cmd[-2] = answer, sid
             self.history.setdefault(sid, []).append([kw["prompt"], answer])
         return cmd, error
 
     def start(self, **kwargs):
         f = self.f
-        jid = f.start(invited=["codex"], **dict({"prompt":REQUEST}, **kwargs))["job"]["id"]
+        jid = f.start(invited=["codex"], **dict(prompt="@Codex 开发、验证、修复并复测", **kwargs))["job"]["id"]
         return jid, worker.run_job(f.d, jid)
 
-    def test_four_native_calls_and_receipts(self):
+    def test_four_natural_steps_without_magic_receipt_tags(self):
         f = self.f
-        f.steps[1]["session"] = 1
         jid, rc = self.start()
         progress = mentions.progress(f.db, jid)
         self.assertEqual(rc, 0, progress)
         self.assertEqual(progress["phase"], "done")
-        self.assertEqual([s["verdict"] for s in progress["steps"]], ["","issues","","pass"])
-        self.assertEqual([s["stage"] for s in progress["steps"]], ["task","verify","fix","retest"])
         self.assertEqual([s["sid"] for s in progress["steps"]], self.ids)
-        self.assertEqual([c["session_id"] for c in f.commands], ["","","","dev","review","abc"])
-        for call, token in zip(f.commands[2:], ["开发产物 A","缺陷 B","修复记录 C","复测证据 D"]):
+        self.assertEqual([c["session_id"] for c in f.commands], ["", "", "", "dev", "review", "abc"])
+        for call, token in zip(f.commands[2:], self.output):
             self.assertIn(token, call["prompt"])
         self.assertIn("只汇总", f.commands[-1]["prompt"])
 
-    def test_one_replan_does_not_duplicate_development(self):
-        self.plans = [[self.f.steps[0]]]
-        jid, rc = self.start()
-        self.assertEqual(rc, 0, mentions.progress(self.f.db,jid))
-        self.assertEqual(len(self.f.commands), 7)
-        self.assertIn("上次分工遗漏",self.f.commands[1]["prompt"])
-        self.assertEqual(sum(c["prompt"].endswith("实现示例") for c in self.f.commands), 1)
+    def test_two_codex_mentions_keep_separate_skills_across_steps(self):
+        f = self.f
+        f.steps[1]["seat"] = f.steps[3]["seat"] = 2
+        picks = [f.skill("codex", 1, "builddemo"), f.skill("codex", 2, "reviewdemo")]
+        jid = f.start(prompt="@Codex【技能 builddemo】 开发，@Codex【技能 reviewdemo】 评审，然后修复并复测",
+                      invited=["codex", "codex"], skills=picks)["job"]["id"]
+        self.assertEqual(worker.run_job(f.d, jid), 0, mentions.progress(f.db, jid))
+        self.assertEqual([call["prompt"].split()[0] for call in f.commands if call["prompt"].startswith("$")],
+                         ["$builddemo", "$reviewdemo"])
+        self.assertEqual([c["session_id"] for c in f.commands], ["", "", "", "dev", "review", "abc"])
 
-    def test_collapsed_twice_blocks_every_action(self):
-        self.plans = [[self.f.steps[0]]]*2
-        jid, rc = self.start()
-        self.assertEqual(rc, 1)
-        self.assertEqual(len(self.f.commands), 2)
-        self.assertEqual(mentions.progress(self.f.db, jid)["phase"], "failed")
-
-    def test_unverified_output_cannot_trigger_repair_or_false_success(self):
-        self.output[1] = "开发自测通过，独立验证待执行"
-        jid, rc = self.start()
-        self.assertEqual(rc, 1)
-        self.assertEqual([s["status"] for s in mentions.progress(self.f.db, jid)["steps"]],
-                         ["done","failed","skipped","skipped"])
-        self.assertEqual(len(self.f.commands), 4)
-        self.assertEqual(self.f.db.execute("SELECT status FROM poly_events WHERE job=?", (jid,)).fetchone()[0], "failed")
-
-    def test_clean_result_does_not_dispatch_edits_or_count_unrun_retest(self):
-        self.output[1] = "全部用例通过，无改动建议\nHUB_CHECK: PASS"
-        jid, rc = self.start()
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(self.f.commands), 4)
-        steps = mentions.progress(self.f.db,jid)["steps"]
-        self.assertEqual([s["status"] for s in steps], ["done","done","unneeded","unneeded"])
-        self.assertEqual(steps[1]["verdict"], "pass")
-        self.assertNotIn("HUB_CHECK", steps[1]["output"])
-        self.assertTrue(all(not s["job"] and not s["retry"] for s in steps[2:]))
-        self.assertIn("无需修复", self.f.commands[-1]["prompt"])
-
-    def test_permission_block_prevents_repair(self):
+    def test_permission_block_prevents_downstream_steps(self):
         self.output[1] = "HUB_BLOCKED: 读取权限被拒绝"
         jid, rc = self.start()
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         steps = mentions.progress(self.f.db, jid)["steps"]
+        self.assertEqual(steps[1]["status"], "failed")
         self.assertIn("读取权限被拒绝", steps[1]["error"])
-        self.assertEqual(steps[1]["retry"], [2,3,4])
+        self.assertEqual(steps[1]["retry"], [2, 3, 4])
         self.assertFalse(steps[2]["job"] or steps[3]["job"])
 
-    def test_two_explicit_identical_targets_rejected_before_execution(self):
+    def test_planner_error_surfaces_underlying_failure_from_log(self):
         f = self.f
-        f.steps[1]["seat"] = f.steps[3]["seat"] = 2
-        jid = f.start(prompt="@Codex[续用:abc] 开发，@Codex[续用:abc] 独立验证，然后修复并复测",
-                      invited=["codex","codex"])["job"]["id"]
-        self.assertEqual(worker.run_job(f.d, jid), 1)
-        self.assertEqual(len(f.commands), 1)
-        self.assertIn("同一会话", f.db.execute("select error from jobs where id=?",(jid,)).fetchone()[0])
+        log_path = f.base / "planner.log"
+        log_path.write_text('{"type":"turn.started"}\n{"type":"turn.failed","error":{"message":"workspace routing discovery failed"}}\n')
+        with f.db:
+            f.db.execute("INSERT INTO jobs(id,engine,project_id,cwd,prompt,status,created_at,log_path) VALUES('p1','codex','unassigned',?,'x','failed','now',?)",
+                         (str(f.src), str(log_path)))
+        self.assertEqual(mentions._planner_error(f.db, dict(id="p1", error="进程退出码 1")),
+                         "workspace routing discovery failed")
 
-    def test_two_codex_mentions_keep_separate_skills_across_phases(self):
+
+class PlanConfirmationFlow(TestCase):
+    def setUp(self):
+        f = self.f = test_mentions.Coordination()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+
+    def run_with_live_answers(self, prompt, invited, plans, answers):
         f = self.f
-        f.steps[1]["seat"] = f.steps[3]["seat"] = 2
-        picks = [f.skill("codex",1,"builddemo"),f.skill("codex",2,"reviewdemo")]
-        jid = f.start(prompt="@Codex【技能 builddemo】 开发，@Codex【技能 reviewdemo】 独立验证，然后修复并复测",
-                      invited=["codex","codex"],skills=picks)["job"]["id"]
-        self.assertEqual(worker.run_job(f.d,jid), 0, mentions.progress(f.db,jid))
-        self.assertEqual([call["prompt"].split()[0] for call in f.commands if call["prompt"].startswith("$")],
-                         ["$builddemo","$reviewdemo"])
-        self.assertEqual([c["session_id"] for c in f.commands], ["","","","dev","review","abc"])
+        f.steps = plans[0]
+        queue = list(plans)
+        orig_fake = f.fake
 
-    def test_reused_developer_id_rejected(self):
-        self.ids[1] = "dev"
-        jid, rc = self.start()
+        def fake_with_plans(**kw):
+            cmd, err = orig_fake(**kw)
+            if "【Poly Hub · @ 分工】" in kw["prompt"] and queue:
+                current = queue.pop(0)
+                f.steps = current
+                cmd[-8] = json.dumps(dict(steps=current), ensure_ascii=False)
+            return cmd, err
+
+        f.patch(worker, "build_command", side_effect=fake_with_plans)
+        orig_ask = live_input.ask
+        f.patch(live_input, "ask", side_effect=lambda *a, **kw: orig_ask(*a, **kw, timeout=5))
+        f.patch(mentions, "confirm_plan", side_effect=_REAL_CONFIRM_PLAN)
+        lead = f.start(prompt=prompt, invited=invited)["job"]["id"]
+        cards = []
+        pending_answers = list(answers)
+        with ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(worker.run_job, f.d, lead)
+            deadline = time.monotonic() + 10
+            while not fut.done() and time.monotonic() < deadline:
+                for card in live_input.pending(f.db):
+                    if card["id"] == lead and card["token"] not in {c["token"] for c in cards}:
+                        cards.append(card)
+                        choice, text = pending_answers.pop(0)
+                        live_input.answer(f.db, dict(job=card["id"], token=card["token"], choice=choice, text=text))
+                time.sleep(0.05)
+            rc = fut.result(timeout=10)
+        return lead, rc, cards
+
+    def test_plan_confirm_then_execute(self):
+        plan = [
+            dict(id=1, seat=1, task="独立评审架构设计", after=[], access="read"),
+            dict(id=2, seat=2, task="独立评审前端交互", after=[], access="read"),
+        ]
+        lead, rc, cards = self.run_with_live_answers(
+            "@Codex @Antigravity 你们两个同时独立 review 架构和前端",
+            ["codex", "agy"],
+            [plan],
+            [("yes", mentions.PLAN_CONFIRM)],
+        )
+        self.assertEqual(rc, 0, mentions.progress(self.f.db, lead))
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["question"], "请确认编排方案")
+        self.assertEqual(cards[0]["options"], [mentions.PLAN_CONFIRM])
+        self.assertIn("独立评审架构设计", cards[0]["detail"])
+        self.assertIn("独立评审前端交互", cards[0]["detail"])
+        self.assertEqual(mentions.progress(self.f.db, lead)["phase"], "done")
+
+    def test_plan_feedback_revises_plan_before_dispatch(self):
+        plan_v1 = [
+            dict(id=1, seat=1, task="并行看架构", after=[], access="read"),
+            dict(id=2, seat=2, task="并行看前端", after=[], access="read"),
+        ]
+        plan_v2 = [
+            dict(id=1, seat=2, task="先完整看前端交互", after=[], access="read"),
+            dict(id=2, seat=1, task="结合前端结果再评审架构", after=[1], access="read"),
+        ]
+        lead, rc, cards = self.run_with_live_answers(
+            "@Codex @Antigravity 评审一下架构和前端",
+            ["codex", "agy"],
+            [plan_v1, plan_v2],
+            [("yes", "改成先让 Antigravity 看前端，再让 Codex 基于结果看架构"),
+             ("yes", mentions.PLAN_CONFIRM)],
+        )
+        self.assertEqual(rc, 0, mentions.progress(self.f.db, lead))
+        self.assertEqual(len(cards), 2)
+        self.assertIn("并行看架构", cards[0]["detail"])
+        self.assertIn("结合前端结果再评审架构", cards[1]["detail"])
+        # Second planner prompt received the user's exact revision note.
+        planner_calls = [c for c in self.f.commands if "【Poly Hub · @ 分工】" in c["prompt"]]
+        self.assertEqual(len(planner_calls), 2)
+        self.assertIn("改成先让 Antigravity 看前端", planner_calls[1]["prompt"])
+        # Delegates followed revised plan (seat 2 -> agy first, seat 1 -> codex second).
+        steps = mentions.progress(self.f.db, lead)["steps"]
+        self.assertEqual([s["engine"] for s in steps], ["agy", "codex"])
+        self.assertEqual([s["after"] for s in steps], [[], [1]])
+
+    def test_plan_decline_cancels_without_dispatching_delegates(self):
+        plan = [
+            dict(id=1, seat=1, task="审架构", after=[], access="read"),
+            dict(id=2, seat=2, task="审前端", after=[], access="read"),
+        ]
+        lead, rc, cards = self.run_with_live_answers(
+            "@Codex @Antigravity 评审一下架构和前端",
+            ["codex", "agy"],
+            [plan],
+            [("no", "")],
+        )
         self.assertEqual(rc, 1)
-        self.assertEqual(mentions.progress(self.f.db, jid)["steps"][1]["status"], "failed")
-        self.assertEqual(len(self.f.commands), 4)
+        self.assertEqual(len(cards), 1)
+        # Only the planner ran; zero delegates and no summary ran.
+        self.assertEqual(len(self.f.commands), 1)
+        err = self.f.db.execute("SELECT error FROM jobs WHERE id=?", (lead,)).fetchone()[0]
+        self.assertIn("已取消本次编排", err)
 
-    def test_failed_retest_keeps_evidence_retry_only_last_step(self):
-        f = self.f
-        self.output[-1] = "边界仍失败\nHUB_CHECK: FAIL"
-        jid, rc = self.start()
-        self.assertEqual(rc, 1)
-        last = mentions.progress(f.db, jid)["steps"][-1]
-        self.assertEqual(last["retry"], [4])
-        self.assertIn("边界仍失败",last["output"])
-        self.output[-1] = "重新检查通过\nHUB_CHECK: PASS"
-        f.commands.clear()
-        root = f.s["key"]
-        retry = mentions.retry(bridge,f.db,f.d,dict(root=root,project_id="unassigned",lead=jid,
-            version=poly.room(f.db,root)["version"],step=4,expected_job_id=last["job"],downstream=False))
-        current = retry["job"]["id"]
-        self.assertEqual(worker.run_job(f.d,current),0,mentions.progress(f.db,current))
-        self.assertEqual([c["session_id"] for c in f.commands], ["review","abc"])
-        self.assertTrue(all(s["reused"] for s in mentions.progress(f.db,current)["steps"][:3]))
-
-    def test_selected_skill_only_invoked_once(self):
-        pick = self.f.skill("codex",1,"localcheck")
-        jid, rc = self.start(prompt=REQUEST.replace("@Codex", "@Codex【技能 localcheck】"),skills=[pick])
-        self.assertEqual(rc, 0)
-        self.assertEqual([c["prompt"].startswith("$localcheck ") for c in self.f.commands],
-                         [False,True,False,False,False,False])
+    def test_single_seat_single_step_skips_confirmation(self):
+        plan = [dict(id=1, seat=1, task="单独查一下日志", after=[], access="read")]
+        lead, rc, cards = self.run_with_live_answers(
+            "@Codex 单独查一下日志",
+            ["codex"],
+            [plan],
+            [],
+        )
+        self.assertEqual(rc, 0, mentions.progress(self.f.db, lead))
+        self.assertEqual(cards, [])

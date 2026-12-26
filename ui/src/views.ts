@@ -80,7 +80,7 @@ export const shell = html`
         <button data-action="assistant-setup">${icon("sessions",16)}助手与项目</button>
         <button data-action="scan">${icon("scan",16)}扫描本地目录</button>
         <button data-action="reset">${icon("refresh",16)}重置默认分类</button>
-        <small id="hub-version">Poly Hub 2.10.0</small>
+        <small id="hub-version">Poly Hub 2.11.0</small>
       </div>
     </footer>
   </aside>

@@ -129,13 +129,10 @@ def resolve(db,lead,run,data,steps):
         except ValueError as exc:
             if explicit(seat):raise ValueError(f"第 {i} 步无法续用，{exc}") from None
             continue
-        reviewing=s.get("phase") in ("verify","retest")
-        if any((steps[k-1].get("phase") in ("verify","retest")) != reviewing
-               for k in chosen.get(key,[])):
-            raise ValueError("验证与开发指定了同一会话，未派发")
         chosen.setdefault(key,[]).append(i)
         s["target"]=key
 
 
 def explicit(seat):
     return bool(seat.get("pin") or seat.get("require_reuse"))
+
