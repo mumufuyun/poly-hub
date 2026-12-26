@@ -34,7 +34,7 @@ try{
   const a=await connect(resolve(base,config.command),config.args,resolve(base,config.cwd),installed?{}:{AGENT_HUB_DATA_DIR:dir});
   const b=await connect(process.execPath,[join(ant,"server/index.mjs"),"--data-dir="+dir],ant);
   const expected=await readFile(join(ant,"ui/dist/app.html"),"utf8");
-const appUri=`ui://agent-hub/app-2.11.0-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.12.0-${createHash("sha256").update(expected).digest("hex").slice(0,12)}.html`;
   for(const c of clients){
     const api=await c.listTools();
     assert.deepEqual(api.tools.find(t=>t.name==="app_session_library")?._meta.ui.visibility,["app"]);
@@ -60,9 +60,10 @@ const appUri=`ui://agent-hub/app-2.11.0-${createHash("sha256").update(expected).
     for(const t of api.tools){
       assert.ok(!("require_review" in (t.inputSchema?.properties||{})));
       assert.ok(!t.inputSchema?.properties?.status?.enum?.includes("review"));
-      assert.ok(!t.inputSchema?.properties?.status?.enum?.includes("waiting"));
       assert.ok(!["app_desktop_import","app_desktop_replies","app_desktop_return","app_doubao_titles","app_open_desktop"].includes(t.name));
     }
+    const recordsTool=api.tools.find(t=>t.name==="app_task_records");
+    assert.ok(recordsTool?.inputSchema?.properties?.status?.enum?.includes("waiting"));
     const server=c.getServerVersion();
     assert.equal(server.title,"Poly Hub");
     const logo=await readFile(join(ant,"assets/logo.svg"),"base64");

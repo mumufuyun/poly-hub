@@ -6,10 +6,12 @@ Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions toget
 
 ![Poly Hub with a synthetic conversation and two mentioned assistants](docs/workspace.png)
 
-## 2.11.0 on main
+## 2.12.0 on main
 
 - **Natural-language `@` orchestration redesign & plan confirmation loop.** Removed brittle keyword regex heuristics, rigid phase state-machine blocks, and magic receipt checks from natural-language `@` plans, keeping only structural and safety invariants (valid JSON, acyclic DAG, no uninvited assistants). The lead assistant autonomously plans parallelism, ordering and roles. Multi-assistant or multi-step plans display an interactive confirmation card before dispatch where you can confirm, type revision feedback to replan, or cancel; single-assistant single-step requests run directly.
 - **Empty-schema native MCP confirmation fix.** Native MCP elicitations with `properties: {}` now render as a standard confirmation dialog and reply with `{}` instead of falling back to a raw JSON input box.
+- **Reliability and state safeguards.** Project references are validated consistently, ordinary dispatches, workflows and Poly rooms carry idempotency keys, uncertain launches remain durable for inspection, workflows cannot occupy sessions waiting for user input, internal collaboration steps stay out of user records, and cancellation is distinct from infrastructure failure.
+- **File and image attachments.** New sessions, continuations and `@` plans accept files through the plus button, drag and drop, or `file://` paths. Images show thumbnails, other files show their names and sizes, and imported files stay in a private local directory explicitly granted to the executor. Each file is limited to 20 MB.
 - **Included from 2.10.0.** Type `/` in a new message or reply to search local skills per `@` mention and manage selections inline.
 
 [Build or preview from source](#build-from-source) to try these features. The offline preview uses simulated skills and results. The 2.9.1 downloads below predate these changes.
@@ -67,7 +69,7 @@ Choose a lead assistant and try this message.
 
 > Define acceptance criteria. Ask @Codex to implement the directory picker, then ask a second @Codex to verify it against the criteria. Summarize the changes and list unresolved issues.
 
-On main, the lead plans up to eight steps. If the hub detects missing verification or repair stages, it asks the planner to try again once before dispatch. Missing verification evidence or a failed retest leaves the workflow incomplete. A clean check can skip a final fix and retest when nothing else depends on them. Click a result to inspect the corresponding native session. Use the assistant picker to hand off the next turn or **@ → 手动编排 → 并行** to compare independent answers.
+On main, the lead plans up to eight steps. Multi-assistant or multi-step plans show a confirmation card before dispatch, where you can confirm, request a revised plan, or cancel. Missing verification evidence or a failed check leaves the workflow incomplete and visible in the summary. Click a result to inspect the corresponding native session. Use the assistant picker to hand off the next turn or **@ → 手动编排 → 并行** to compare independent answers.
 
 ## Opening files
 

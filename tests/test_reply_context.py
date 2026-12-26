@@ -73,6 +73,12 @@ class ReplyContext(unittest.TestCase):
         self.assertEqual(record["prompt"],"对照两份结论")
         self.assertEqual(details["owner"],self.root)
 
+    def test_attachment_directory_is_carried_into_poly_continuation(self):
+        attachment_dir=Path(self.f.tmp)/"attachments"
+        attachment_dir.mkdir()
+        job=self.send(extra_dirs=[str(attachment_dir)])
+        self.assertEqual(job["extra_dirs"],[str(attachment_dir)])
+
     def test_delayed_summary_same_native_is_not_the_visible_previous_answer(self):
         f=self.f
         old=self.send(prompt="@Codex 推送源码")

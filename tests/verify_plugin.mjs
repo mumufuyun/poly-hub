@@ -16,7 +16,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const SERVER_JS = path.join(PLUGIN_ROOT, "server", "index.mjs");
 const BRIDGE_PY = path.join(PLUGIN_ROOT, "server", "bridge.py");
 const APP_HTML = path.join(PLUGIN_ROOT, "ui", "dist", "app.html");
-const appUri=`ui://agent-hub/app-2.11.0-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
+const appUri=`ui://agent-hub/app-2.12.0-${createHash("sha256").update(await (await import("node:fs/promises")).readFile(APP_HTML)).digest("hex").slice(0,12)}.html`;
 async function runBridge(dataDir, subcmd, args = []) {
   const { stdout } = await execFileAsync(
     "python3",
@@ -105,6 +105,7 @@ async function main() {
       "app_poly_detail","app_poly_send","app_open_reference","app_mention_send","app_mention_retry","app_mention_preferences",
       "app_get_dashboard","app_task_records",
       "app_dispatch","app_fork_codex",
+      "app_import_attachment",
       "app_pick_folders",
       "app_list_models","app_list_skills",
       "app_create_task",
@@ -197,6 +198,13 @@ async function main() {
     assert.ok(Array.isArray(appDashRes.structuredContent?.sessions));
     assert.ok(!appDashRes.structuredContent?.handoff?.path);
     console.log("[PASS] MCP app_get_dashboard verified");
+
+    const attachment=await invoke("app_import_attachment",{
+      name:"验收材料.txt",mime:"text/plain",data:Buffer.from("Poly Hub attachment test").toString("base64")
+    });
+    assert.ok(attachment.path.startsWith(path.join(tmpDataDir,"attachments")));
+    assert.equal(await fs.readFile(attachment.path,"utf8"),"Poly Hub attachment test");
+    console.log("[PASS] MCP attachment import saved a private local file");
 
     await client.close();
 

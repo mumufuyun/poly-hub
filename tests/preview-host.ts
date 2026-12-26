@@ -359,6 +359,7 @@ export class App {
       }
       case "app_studio":return result(fixture(a));
       case "app_open_reference":return result({ok:true,mode:"preview"});
+      case "app_import_attachment":return result({ok:true,path:"/fixture/attachments/"+String(a.name||"attachment"),name:a.name,mime:a.mime||"application/octet-stream",size:Math.floor(String(a.data||"").length*.75)});
       case "app_mention_preferences":{
         if(a.action==="save"){
           if(a.revision!==preferences.revision)throw Error("请重新打开设置");

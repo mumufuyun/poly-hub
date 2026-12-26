@@ -105,7 +105,7 @@ def check_args(method,args):
     if method not in METHODS or not isinstance(args,dict):
         raise ValueError("未知的会话操作")
     common={"skills","permission_mode","engine","project_id","prompt","model","reasoning_effort"}
-    shared={"root","target","version","include","kind","continuation_mode","reply_to","anchor_seq"}
+    shared={"root","target","version","include","kind","continuation_mode","reply_to","anchor_seq","extra_dirs"}
     extra={"app_dispatch":{"session_id","cwd","extra_dirs","return_job_id","task_id"},
            "app_poly_send":shared,
            "app_mention_send":shared|{"invited","token"}}

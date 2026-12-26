@@ -80,7 +80,7 @@ export const shell = html`
         <button data-action="assistant-setup">${icon("sessions",16)}助手与项目</button>
         <button data-action="scan">${icon("scan",16)}扫描本地目录</button>
         <button data-action="reset">${icon("refresh",16)}重置默认分类</button>
-        <small id="hub-version">Poly Hub 2.11.0</small>
+        <small id="hub-version">Poly Hub 2.12.0</small>
       </div>
     </footer>
   </aside>
@@ -92,6 +92,7 @@ export const shell = html`
     <section id="new-task" aria-label="新会话">
       <form class="welcome" id="new-form">
         <div class="composer new-box">
+          <div class="attachment-chips" hidden aria-label="已添加的附件"></div>
           <div class="at-chips" hidden></div>
           <textarea rows="3" name="prompt" aria-label="会话指令" placeholder="输入任务，@ 助手，/ 技能…" required></textarea>
           <div id="workflow" hidden>
@@ -109,6 +110,8 @@ export const shell = html`
             </div>
           </div>
           <div class="entry-bar row">
+            <button type="button" id="new-attach" class="icon-btn attach-button" aria-label="添加文件或图片" title="添加文件或图片">${icon("plus",17)}</button>
+            <input id="new-file-input" class="attachment-input" type="file" multiple accept="image/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx" tabindex="-1" aria-hidden="true">
             <div id="single-target" class="row">${engineSelect("new-engine")}${modelControls()}${accessControl()}</div>
             <div class="row buttons">
               <button type="button" id="ask-new" class="icon-btn" aria-label="@ 助手参与编排" title="@ 助手参与编排" aria-expanded="false">@</button>
@@ -163,6 +166,7 @@ export const shell = html`
       <section id="turn-queue" class="column" aria-label="待发消息" aria-live="polite" hidden></section>
       <div class="reply">
         <form id="continue-form" class="composer column">
+          <div class="attachment-chips" hidden aria-label="已添加的附件"></div>
           <div id="reply-quotes" aria-label="引用的回复" role="group" aria-live="polite" hidden></div>
           <div id="turn-destination" role="status" hidden></div>
           <div class="at-chips" hidden></div>
@@ -190,6 +194,8 @@ export const shell = html`
             </details>
             ${modelControls()}${accessControl()}
             <div class="reply-actions row">
+              <button type="button" id="reply-attach" class="icon-btn attach-button" aria-label="添加文件或图片" title="添加文件或图片">${icon("plus",17)}</button>
+              <input id="reply-file-input" class="attachment-input" type="file" multiple accept="image/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx" tabindex="-1" aria-hidden="true">
               <button type="button" id="ask-once" title="@ 助手参与编排" aria-label="@ 助手参与编排" aria-expanded="false">@</button>
               <button type="button" id="back-poly" data-action="back-poly" hidden>返回主会话</button>
               <button type="button" id="more-session" class="icon-btn" data-action="more-session" aria-controls="session-options"

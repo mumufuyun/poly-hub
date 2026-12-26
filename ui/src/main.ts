@@ -34,6 +34,7 @@ import { SessionMenu } from "./session-menu";
 import { SessionProgress, matchesRoute, progressLinks } from "./session-progress";
 import { TaskHistory, type RecordPage } from "./records";
 import { type Task, type Trace } from "./model";
+import { Attachments, type Attachment } from "./attachments";
 import {watchOverflow} from "./overflow";
 import { aliasForm, rerouteForm, reuseForm, documents, projectForm, setupBindings, projectBindingsPayload, scanView, type FlowPreview, type Source } from "./panels";
 
@@ -63,7 +64,7 @@ type Conversation = {
   focusLatest?: boolean;
 };
 type Cursor={range?:[number,number];direction?:"forward"|"backward"|"none";scroll?:number;left?:number};
-type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];skills?:PickedSkill[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number};
+type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];skills?:PickedSkill[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number;attachments?:Attachment[]};
 type NativeSnapshot={
   fresh:Draft;search:Cursor & {text:string};filtersOpen:boolean;focus?:"reply"|"new"|"search"|"stream";
   viewport:ReturnType<ReadingPane["view"]["snapshot"]>;
@@ -76,7 +77,7 @@ type Snapshot = {
   lastLaunch:string;drafts:Map<string,Draft>;conversation?:Conversation;
   data:Dashboard;choices:Map<string,Choice>;native?:NativeSnapshot;
 };
-const version="2.11.0";
+const version="2.12.0";
 start(version,()=>new App({ name:"Poly Hub",version },{}),mount);
 
 function mount(app:App,restore?:Snapshot){
@@ -228,7 +229,11 @@ const turns=new TurnControls(tool,()=>{if(current)drawControls(current)},notify)
 const progressView=new SessionProgress(()=>{if(current)drawControls(current)});
 let documentScope: string | undefined;
 const flow=new FlowEditor(e=>tool<Catalog>("app_list_models",{engine:e}),drawComposer);
-function hasDraft(field:HTMLTextAreaElement){return !!field.value||!!at.skills(field).length}
+function formFor(field:HTMLTextAreaElement){return field.closest<HTMLFormElement>("form")!}
+function hasDraft(field:HTMLTextAreaElement){return !!field.value||!!at.skills(field).length||attachments.has(formFor(field))}
+function extraDirectories(form:HTMLFormElement,base:string[]=[]){
+  return [...new Set([...base,...attachments.directories(form)])];
+}
 const slash=new SkillMenu(at,(engine,cwd)=>tool("app_list_skills",{engine,cwd}),field=>{
   if(!data)return;
   if(field===newPrompt&&!current&&!flow.active)
@@ -313,6 +318,10 @@ function requestAway(){
 listen(stream,"scroll",requestAway);
 listen(window,"resize",requestAway);
 const reading=new ReadingPane();
+const attachments=new Attachments(tool,notify,()=>{
+  reading.view.reflow();
+  if(current)drawControls(current);
+});
 // Embedded WebKit can defer ResizeObserver while the host is backgrounded.
 // Keep the last reply in sight as the draft gains or loses a line.
 draft.addEventListener("input",()=>{
@@ -1396,7 +1405,8 @@ function restoreCursor(field:HTMLInputElement|HTMLTextAreaElement,saved?:Cursor)
 }
 function replyDraft(c:Conversation):Draft{
   return {intent:c.intent,text:draft.value,routes:at.routes(draft),skills:at.skills(draft),engine:replyEngine.value as Engine,
-    dest:c.dest,share:includeContext.checked,reference:c.reference,anchor:c.anchor,...cursor(draft)};
+    dest:c.dest,share:includeContext.checked,reference:c.reference,anchor:c.anchor,
+    attachments:attachments.snapshot(continuation),...cursor(draft)};
 }
 function switchView(c?: Conversation,resuming=false) {
   management=undefined;
@@ -1429,6 +1439,7 @@ function switchView(c?: Conversation,resuming=false) {
   c.anchor=saved?.anchor;
   includeContext.checked=saved?.share??true;
   draft.value = saved?.text ?? "";
+  attachments.restore(continuation,saved?.attachments);
   at.restoreRoutes(draft,saved?.routes,saved?.skills);
   setEngine(replyEngine, saved?.engine ?? c.engine);
   paint("detail-error",html``);
@@ -1877,9 +1888,9 @@ async function runAction(action: string, id: string, item=current,jobId="") {
       await refresh(false);
       const row=data?.sessions.find(s=>s.key===root)||created;
       const saved=current?.key===old?replyDraft(current):drafts.get(old);
-      const carry=saved?.text||saved?.skills?.length;
+      const carry=saved?.text||saved?.skills?.length||saved?.attachments?.length;
       const dest=existing?"native/"+old:root;
-      if(saved&&carry)drafts.set(dest,{text:saved.text,engine:item.session.engine,share:saved.share,skills:saved.skills,routes:saved.routes});
+      if(saved&&carry)drafts.set(dest,{text:saved.text,engine:item.session.engine,share:saved.share,skills:saved.skills,routes:saved.routes,attachments:saved.attachments});
       openSession(row);
       if(existing&&carry)await runAction("poly-native",old);
       drafts.delete(old);
@@ -2192,6 +2203,7 @@ function finishDraft(c:Conversation,text:string,intent?:Intent,resetRoute=false,
   current.intent=undefined;
   if(draft.value===text&&JSON.stringify(at.skills(draft))===JSON.stringify(skills)){
     draft.value="";at.restoreRoutes(draft);
+    attachments.clear(continuation);
     current.anchor=undefined;
     if(resetRoute){
       current.dest=undefined;includeContext.checked=true;
@@ -2277,11 +2289,15 @@ async function submit(form: HTMLFormElement, run: boolean) {
   if(form===newForm&&flow.active){
     const origin=current;
     const paths=directories(folders);
+    const extra=extraDirectories(newForm,paths.slice(1));
+    const selected=paths.length?[paths[0],...extra]:[];
     if(flow.origin==="__missing__")throw new Error("请重新选择首步会话");
     const steps=flow.read();
+    const flowPrompt=attachments.withPrompt(newForm,prompt);
     const r=await tool<{task:Task;run?:{ok:boolean;error?:string}}>("app_workflow",{
-      project_id,prompt,steps,session_id:flow.origin||undefined,cwd:paths[0],extra_dirs:paths.slice(1),run_immediately:run});
-    if(newPrompt.value===fd.get("prompt"))newPrompt.value="";
+      project_id,prompt:flowPrompt,steps,session_id:flow.origin||undefined,cwd:selected[0],extra_dirs:paths.length?selected.slice(1):extra,
+      idempotency_key:requestId(),run_immediately:run});
+    if(newPrompt.value===fd.get("prompt")){newPrompt.value="";attachments.clear(newForm)}
     if(r.run?.ok===false)notify(r.run.error||"启动失败");
     if(current===origin&&!hasDraft(newPrompt)&&flow.active&&!drawer.open&&!modal.open)showTrace(r.task.id);
     await refresh();return;
@@ -2314,8 +2330,9 @@ async function submit(form: HTMLFormElement, run: boolean) {
     if(data?.turns_version!==1)throw Error("补充通道暂不可用，草稿已保留");
     const source=current;
     const steering=current.intent;
+    const steered=attachments.withPrompt(form,prompt);
     try{
-      await turns.supplement(steering,prompt);
+      await turns.supplement(steering,steered);
       finishDraft(source,prompt,steering);
       notify("原生助手已接收补充");
     }finally{loadTurns(current)}
@@ -2325,12 +2342,13 @@ async function submit(form: HTMLFormElement, run: boolean) {
   // their original recipient even when it names another assistant.
   const nativeOnly=form===continuation&&!!(current?.parent||current?.executionRoot);
   const invited=nativeOnly?[]:mentions(prompt);
-  const routed=at.encode(field,prompt,engine as Engine,invited);
+  const routed=attachments.withPrompt(form,at.encode(field,prompt,engine as Engine,invited));
   const sameSkills=(other:PickedSkill[]=[])=>JSON.stringify(other)===JSON.stringify(skills);
   const unchangedDraft=()=>field.value===prompt&&sameSkills(at.skills(field));
   const clearSent=()=>{
     field.value="";
     at.restoreRoutes(field);
+    attachments.clear(formFor(field));
     if(field===newPrompt)at.sync(field,!flow.active);
   };
   if(invited.length&&data?.mention_routing!==1)throw new Error("协作服务还未更新，请重新进入 Poly Hub。草稿已保留。");
@@ -2370,6 +2388,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
       const anchor=modern&&!parent&&!quoted&&!intent&&includeContext.checked&&room?.reply_version===1?
         target.anchor??visibleReply(room):undefined;
       const kind=parent?"native":quoted||modern&&target.dest===""&&!invited.length?"call":"say";
+      const attachmentDirs=extraDirectories(form);
       const before=draft.value;
       let newLock="";
       const share=!parent&&includeContext.checked;
@@ -2400,6 +2419,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
           root,version:room?.version||0,project_id:parent?.project_id||target.session?.project_id||from.projectId,engine,
           target:dest,...(modern&&!dest&&(target.dest===""||engine!==from.engine)?{continuation_mode:"new"}:{}),
           ...(invited.length?{invited,token:requestId()}:{kind}),prompt:routed,include:share,...choice,
+          ...(attachmentDirs.length?{extra_dirs:attachmentDirs}:{}),
           ...(quoted?{kind,reply_to:quoted}:anchor?{anchor_seq:anchor}:{})
         };
         if(modern){
@@ -2453,7 +2473,9 @@ async function submit(form: HTMLFormElement, run: boolean) {
     } else {
       const args={
         project_id: from.sessionId||target.job ? from.projectId : targetProject(data?.projects || [], from.projectId),
-        engine, session_id: from.sessionId || undefined, cwd: from.cwd, extra_dirs: from.extra_dirs, prompt:routed, ...choice,
+        engine, session_id: from.sessionId || undefined, cwd: from.cwd,
+        extra_dirs: extraDirectories(form,from.extra_dirs||[]), prompt:routed,
+        idempotency_key:requestId(), ...choice,
       };
       if(modern){
         const result=await turns.submit("app_dispatch",args,intent,from.sessionId?undefined:target.job?.id);
@@ -2479,7 +2501,10 @@ async function submit(form: HTMLFormElement, run: boolean) {
   } else if (form === newForm) {
     if (!routed.trim()) throw new Error("请填写任务指令");
     const paths = directories(folders);
-    const payload = { project_id, engine, prompt:routed, ...choice, cwd: paths[0], extra_dirs: paths.slice(1) };
+    const extra=extraDirectories(newForm,paths.slice(1));
+    const selected=paths.length?[paths[0],...extra]:[];
+    const payload = { project_id, engine, prompt:routed, idempotency_key:requestId(), ...choice,
+      cwd: selected[0], extra_dirs: paths.length?selected.slice(1):extra };
     if (run) {
       const result=await tool<{job:Job;root?:string;room?:Room}>(invited.length?"app_mention_send":"app_dispatch",
         invited.length?{...payload,token:requestId(),invited}:payload);
@@ -2917,6 +2942,7 @@ function boot() {
       byId("filter-options").hidden=!native.filtersOpen;
       byId("session-filters").setAttribute("aria-expanded",String(native.filtersOpen));
       newPrompt.value=native.fresh.text;
+      attachments.restore(newForm,native.fresh.attachments);
       at.restoreRoutes(newPrompt,native.fresh.routes,native.fresh.skills);
       progressView.resume(native.progress);
       restoreResponses(native.responses);
@@ -3044,7 +3070,8 @@ const checkUpdate=sidebarUpdates(app,version,readyForUpdate,():Snapshot=>{
   }
   const focused=document.activeElement;
   const native:NativeSnapshot|undefined=standalone?{
-    fresh:{text:newPrompt.value,routes:at.routes(newPrompt),skills:at.skills(newPrompt),engine:newEngine.value as Engine,...cursor(newPrompt)},
+    fresh:{text:newPrompt.value,routes:at.routes(newPrompt),skills:at.skills(newPrompt),engine:newEngine.value as Engine,
+      attachments:attachments.snapshot(newForm),...cursor(newPrompt)},
     search:{text:search.value,...cursor(search)},filtersOpen:!byId("filter-options").hidden,
     focus:focused===draft?"reply":focused===newPrompt?"new":focused===search?"search":focused===stream?"stream":undefined,
     viewport:reading.view.snapshot(),progress:progressView.snapshot(),responses:savedResponses(),

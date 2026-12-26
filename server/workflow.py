@@ -165,7 +165,7 @@ def queue(conn, directory, task, index, worker_pid=None):
     if sid:hs.assert_visible(conn,step["engine"]+":"+sid)
     origin=conn.execute("SELECT root FROM studio_runs WHERE task=?",(task["id"],)).fetchone()
     if origin:hs.assert_visible(conn,origin[0])
-    if sid and conn.execute("""SELECT 1 FROM jobs WHERE engine=? AND status IN ('running','queued')
+    if sid and conn.execute("""SELECT 1 FROM jobs WHERE engine=? AND status IN ('running','queued','waiting')
                                 AND (session_id=? OR resolved_session_id=?)""",
                             (step["engine"], sid, sid)).fetchone():
         raise ValueError("目标会话正在执行任务，请稍后再试")
@@ -252,22 +252,33 @@ def create(conn, directory, payload, launch, *, attach=None):
     if not prompt or len(prompt) > 12000 or "\x00" in prompt:
         raise ValueError("请填写 1 至 12000 字的任务目标")
     pid = payload.get("project_id") or "unassigned"
+    pid = hs.project_ref(conn, pid)
     project = conn.execute("SELECT * FROM projects WHERE id=? AND hidden=0", (pid,)).fetchone()
-    if not project and pid != "unassigned":
-        raise ValueError("项目已不存在，请重新选择")
     paths = options.folders([payload.get("cwd"), *(payload.get("extra_dirs") or [])])
     if not paths and project:
         paths = options.folders(json.loads(project["cwds_json"])[:1])
     if not paths:
         raise ValueError("请为编排选择工作目录")
     sid = (payload.get("session_id") or "").strip()
+    idem = (payload.get("idempotency_key") or "").strip()
+    if len(idem) > 240:
+        raise ValueError("编排派发标识过长")
+    if idem:
+        prior = conn.execute("SELECT * FROM tasks WHERE idempotency_key=?", (idem,)).fetchone()
+        if prior:
+            same = (prior["project_id"] == pid and prior["prompt"] == prompt and
+                    prior["cwd"] == paths[0] and prior["session_id"] == sid)
+            if not same:
+                raise ValueError("同一编排标识对应的请求内容已变化，请生成新的编排标识")
+            return {"ok": True, "deduplicated": True,
+                    "task": hs.row_to_task(prior), "run": None}
     tid, now = "flow-" + uuid.uuid4().hex[:12], hs.now_iso()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("""INSERT INTO tasks(id,project_id,title,prompt,engine,session_id,cwd,extra_dirs_json,
-                        workflow_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        workflow_json,created_at,updated_at,idempotency_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (tid, pid, prompt.splitlines()[0][:64], prompt, steps[0]["engine"], sid, paths[0],
-                      json.dumps(paths[1:], ensure_ascii=False), json.dumps(steps, ensure_ascii=False), now, now))
+                      json.dumps(paths[1:], ensure_ascii=False), json.dumps(steps, ensure_ascii=False), now, now, idem))
         task = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
         if attach:attach(tid)
         jid = queue(conn, directory, task, 0) if payload.get("run_immediately") else ""

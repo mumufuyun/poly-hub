@@ -115,6 +115,7 @@ export interface Session {
 
 export const stages = {
   cancelled: "已停止",
+  waiting: "等你处理",
   running: "执行中",
   failed: "执行失败",
   todo: "待执行",

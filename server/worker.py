@@ -488,6 +488,16 @@ def run_job(data_dir: str, job_id: str) -> int:
                              job["resolved_session_id"] or job["session_id"],"",str(exc) or "已停止",data_dir)
             finally:db.close()
             return 0 if confirmed else 1
+        except mentions.PlanCancelled as exc:
+            db = hs.open_db(data_dir)
+            try:
+                row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row:
+                    finalize_job(db, job_id, row["task_id"], "cancelled",
+                                 row["resolved_session_id"] or row["session_id"], "", str(exc), data_dir)
+            finally:
+                db.close()
+            return 1
         except Exception as exc:
             db = hs.open_db(data_dir)
             try:

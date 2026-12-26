@@ -635,14 +635,23 @@ def create(api,db,directory,p):
     pid=p.get("project_id") or "inbox"
     text=p["prompt"]
     if not text.strip():raise ValueError("请填写任务指令")
-    key=engine+":poly-"+uuid.uuid4().hex
+    idem=(p.get("idempotency_key") or "").strip()
+    key=engine+":poly-"+(hashlib.sha256(idem.encode()).hexdigest()[:32] if idem else uuid.uuid4().hex)
     spec=dict(root=key,kind="say",engine=engine,target="",prompt=text,version=0,initial=[],new_room=True,
               continuation_mode="new",
               source=dict(project_id=pid,title=text.strip().splitlines()[0][:60]))
     response=api.spawn_job(db,directory,engine=engine,project_id=pid,prompt=text,cwd=p.get("cwd",""),
         extra_dirs=p.get("extra_dirs"),model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
-        continuation_mode="new",poly_spec=spec,skills=p.get("skills"),permission_mode=p.get("permission_mode",""))
-    if response.get("job"):response.update(root=key,room=meta(db,room(db,key)))
+        continuation_mode="new",poly_spec=spec,skills=p.get("skills"),permission_mode=p.get("permission_mode",""),
+        idempotency_key=idem)
+    if response.get("job"):
+        # A deduplicated retry must return the original room, even when the
+        # caller recomputed its local root from a request token.
+        job=response["job"]
+        job_id=job.get("id") if isinstance(job,dict) else job if isinstance(job,str) else ""
+        event=db.execute("SELECT root FROM poly_events WHERE job=?",(job_id,)).fetchone() if job_id else None
+        key=event[0] if event else key
+        response.update(root=key,room=meta(db,room(db,key)))
     return response
 
 
@@ -695,7 +704,8 @@ def send(api,db,directory,p):
             if not shot:raise ValueError("原生会话暂不可用，请改选新会话")
             item,pairs=shot
             spec.update(title=(item.get("title") or sid)[:80],prior=[x for x in pairs if x[1]])
-    extra=inherited_dirs(db,root,pid,cwd,sid,engine) if p.get("include",True) or sid else []
+    inherited=inherited_dirs(db,root,pid,cwd,sid,engine) if p.get("include",True) or sid else []
+    extra=list(dict.fromkeys([*inherited,*(p.get("extra_dirs") or [])]))
     return api.spawn_job(db,directory,engine=engine,session_id=sid,cwd=cwd,project_id=pid,prompt=text,extra_dirs=extra,
                          model=p.get("model",""),reasoning_effort=p.get("reasoning_effort",""),
                          skills=None if spec.get("mention") else p.get("skills"),

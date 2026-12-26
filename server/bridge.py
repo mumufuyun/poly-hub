@@ -40,12 +40,26 @@ from hub_store import ar  # noqa: E402
 WORKER_PY = SERVER_DIR / "worker.py"
 ENGINES = workflow.ENGINES
 LABELS = dict(ar.ENGINE_LABELS)
+GLOBAL_ACTIVE_LIMIT = 16
+ENGINE_ACTIVE_LIMIT = 8
 
 
 def normalize(value):
     if value in ENGINES:
         return value
     raise ValueError("未知引擎，请重新选择")
+
+
+def capacity_conflict(conn: sqlite3.Connection, engine: str) -> str:
+    """Apply a small cross-room admission guard before creating a worker."""
+    total = conn.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running','waiting')").fetchone()[0]
+    if total >= GLOBAL_ACTIVE_LIMIT:
+        return f"Poly Hub 当前已有 {total} 个任务占用资源，请等待完成后再试。"
+    own = conn.execute("SELECT count(*) FROM jobs WHERE engine=? AND status IN ('queued','running','waiting')",
+                       (engine,)).fetchone()[0]
+    if own >= ENGINE_ACTIVE_LIMIT:
+        return f"{LABELS.get(engine, engine)} 当前已有 {own} 个任务占用资源，请等待完成后再试。"
+    return ""
 
 
 
@@ -1422,6 +1436,14 @@ def cmd_upsert_project(conn: sqlite3.Connection, payload: dict, *, commit=True) 
         kind = "project" if parent_id else "group"
     if kind == "group":
         parent_id = ""
+    elif parent_id:
+        if parent_id == pid:
+            return {"ok": False, "error": "项目不能把自己设为父级"}
+        parent = conn.execute("SELECT id,kind,hidden,parent_id FROM projects WHERE id=?", (parent_id,)).fetchone()
+        if not parent or parent["hidden"]:
+            return {"ok": False, "error": "父级项目不存在或已隐藏"}
+        if parent["kind"] != "group" or parent["parent_id"]:
+            return {"ok": False, "error": "项目父级必须是可见的一级分组"}
 
     cwds = options.folders(payload.get("cwds") or [], check=False)
     existing = conn.execute(hs.PROJECT_SELECT+" WHERE p.id=?", (pid,)).fetchone()
@@ -1543,17 +1565,18 @@ def cmd_delete_project(conn: sqlite3.Connection, project_id: str) -> dict:
 def cmd_assign_session(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
     engine = normalize(args.engine)
     key = f"{engine}:{args.session_id}"
+    project_id = hs.project_ref(conn, args.project_id or "unassigned")
     ts = hs.now_iso()
     bound=poly.member(conn,key)
     if not bound and poly.virtual(key) and poly.room(conn,key):
         bound={"root":key}
     if bound:
         r=poly.room(conn,bound["root"])
-        if args.hidden or args.project_id!=r["project"]:
+        if args.hidden or project_id!=r["project"]:
             if key!=bound["root"] or args.hidden:
                 raise ValueError("请从主会话调整所属项目")
             if poly.active(conn,key):raise ValueError("请等当前执行结束后调整项目")
-            conn.execute("UPDATE poly_rooms SET project=?,version=version+1 WHERE root=?",(args.project_id,key))
+            conn.execute("UPDATE poly_rooms SET project=?,version=version+1 WHERE root=?",(project_id,key))
     conn.execute(
         """
         INSERT INTO session_overrides (session_key, project_id, hidden, note, updated_at)
@@ -1564,10 +1587,10 @@ def cmd_assign_session(conn: sqlite3.Connection, args: argparse.Namespace) -> di
             note = excluded.note,
             updated_at = excluded.updated_at
         """,
-        (key, args.project_id or "unassigned", 1 if args.hidden else 0, args.note or "", ts),
+        (key, project_id, 1 if args.hidden else 0, args.note or "", ts),
     )
     conn.commit()
-    return {"ok": True, "session_key": key, "project_id": args.project_id or "unassigned", "hidden": bool(args.hidden)}
+    return {"ok": True, "session_key": key, "project_id": project_id, "hidden": bool(args.hidden)}
 
 
 def spawn_job(
@@ -1595,6 +1618,7 @@ def spawn_job(
     eng = normalize(engine)
     if eng in ("auto", "all"):
         eng = "agy"
+    project_id = hs.project_ref(conn, project_id)
 
     continuation_mode = (continuation_mode or "auto").strip().lower()
     if continuation_mode not in ("auto", "reuse", "new", "fork"):
@@ -1622,6 +1646,10 @@ def spawn_job(
             if not same:
                 raise ValueError("同一派发标识对应的请求内容已变化，请生成新的派发标识")
             return {"ok": True, "deduplicated": True, "job": hs.row_to_job(prior)}
+
+    capacity_error = capacity_conflict(conn, eng)
+    if capacity_error:
+        return {"ok": False, "busy": True, "error": capacity_error}
 
     options.validate(eng, data_dir, model, reasoning_effort)
     paths = options.folders([cwd, *(extra_dirs or [])])
@@ -1683,32 +1711,33 @@ def spawn_job(
         except ValueError:
             conn.rollback()
             raise
-    conn.execute(
-        """
-        INSERT INTO jobs (
-            id, task_id, project_id, engine, session_id, resolved_session_id,
-            cwd, prompt, model, reasoning_effort, status, log_path, created_at, extra_dirs_json, fork_from_job,
-            continuation_mode, idempotency_key, dispatch_state, delivery_attempt
-        ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 'queued', 1)
-        """,
-        (
-            job_id,
-            task_id,
-            project_id,
-            eng,
-            session_id,
-            resolved_cwd,
-            prompt,
-            model,
-            reasoning_effort,
-            log_path,
-            ts,
-            json.dumps(additional, ensure_ascii=False),
-            fork_from_job,
-            continuation_mode,
-            idem,
-        ),
-    )
+    try:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                id, task_id, project_id, engine, session_id, resolved_session_id,
+                cwd, prompt, model, reasoning_effort, status, log_path, created_at, extra_dirs_json, fork_from_job,
+                continuation_mode, idempotency_key, dispatch_state, delivery_attempt
+            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 'queued', 1)
+            """,
+            (
+                job_id, task_id, project_id, eng, session_id, resolved_cwd, prompt,
+                model, reasoning_effort, log_path, ts,
+                json.dumps(additional, ensure_ascii=False), fork_from_job,
+                continuation_mode, idem,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        if not idem:
+            raise
+        conn.rollback()
+        prior = conn.execute("SELECT * FROM jobs WHERE idempotency_key=?", (idem,)).fetchone()
+        if prior:
+            same = (prior["engine"] == eng and prior["prompt"] == prompt and
+                    prior["session_id"] == session_id and prior["task_id"] == task_id)
+            if same:
+                return {"ok": True, "deduplicated": True, "job": hs.row_to_job(prior)}
+        raise ValueError("同一派发标识对应的请求内容已变化，请生成新的派发标识")
     if picks:
         conn.execute("UPDATE jobs SET skill_json=? WHERE id=?",(json.dumps(picks[0]),job_id))
     if permission_mode:
@@ -1727,7 +1756,13 @@ def spawn_job(
     turns.bind(conn,idem,job_id)
     conn.commit()
 
-    return launch(conn, data_dir, job_id, resolved_cwd)
+    try:
+        return launch(conn, data_dir, job_id, resolved_cwd)
+    except Exception as exc:
+        # The durable row was committed before the detached process launch.
+        # Preserve it as accepted-but-unknown so a caller can safely retry with
+        # the same idempotency key and inspect one authoritative job.
+        return mark_dispatch_unknown(conn, job_id, str(exc) or "后台启动结果未确认")
 
 
 def launch(conn, data_dir, job_id, cwd):
@@ -1737,6 +1772,8 @@ def launch(conn, data_dir, job_id, cwd):
     if job["status"] == "waiting":
         return {"ok":True,"job":hs.row_to_job(job)}
     try:
+        with conn:
+            conn.execute("UPDATE jobs SET dispatch_state='starting',delivery_attempt=delivery_attempt+1 WHERE id=? AND status='queued'", (job_id,))
         with open(job["log_path"], "a", encoding="utf-8") as f:
             f.write(f"[{hs.now_iso()}] Queued {job['engine']} {job_id} in {cwd}\n")
         proc = subprocess.Popen(
@@ -1754,6 +1791,16 @@ def launch(conn, data_dir, job_id, cwd):
     return {"ok": True, "job": hs.row_to_job(row)}
 
 
+def mark_dispatch_unknown(conn, job_id: str, error: str) -> dict:
+    """Persist a durable receipt when a detached launch result is unknown."""
+    with conn:
+        conn.execute("""UPDATE jobs SET dispatch_state='unknown',attention_kind='unknown_delivery',
+                attention_message=?,error=CASE WHEN error='' THEN ? ELSE error END
+                WHERE id=? AND status='queued'""", (error[:500], error[:4000], job_id))
+    row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    return {"ok": True, "accepted": True, "delivery_unknown": True, "job": hs.row_to_job(row)}
+
+
 def read_log_tail(path, count):
     if not path:
         return ""
@@ -1761,7 +1808,14 @@ def read_log_tail(path, count):
         with Path(path).open("rb") as log:
             log.seek(max(0, os.fstat(log.fileno()).st_size - 48000))
             lines = log.read().decode("utf-8","replace").splitlines()
-            return "\n".join(lines[-max(1,min(count or 80,300)):])
+            text = "\n".join(lines[-max(1,min(count or 80,300)):])
+            # Logs are diagnostics, not an export channel for credentials or
+            # the user's absolute home path. Keep useful error text while
+            # masking common key formats before it reaches the UI.
+            text = text.replace(str(Path.home()), "~")
+            text = re.sub(r"(?i)(\b(?:bearer\s+))[A-Za-z0-9._~+/=-]+", r"\1[redacted]", text)
+            text = re.sub(r"(?i)(\b(?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", text)
+            return text
     except OSError:
         return ""
 
@@ -1818,6 +1872,7 @@ def cmd_dispatch(conn: sqlite3.Connection, data_dir: str, payload: dict) -> dict
         extra_dirs=payload.get("extra_dirs"),
         permission_mode=payload.get("permission_mode",""),
         continuation_mode=payload.get("continuation_mode") or "auto",
+        idempotency_key=(payload.get("idempotency_key") or "").strip(),
     )
 
 
@@ -1898,6 +1953,7 @@ def cmd_create_task(conn: sqlite3.Connection, data_dir: str, payload: dict, *, p
     if not title:
         title = prompt[:48]
     project_id = (payload.get("project_id") or "inbox").strip()
+    project_id = hs.project_ref(conn, project_id)
     engine = normalize(payload.get("engine") or "codex")
     if engine in ("auto", "all"):
         engine = "codex"
@@ -1914,6 +1970,18 @@ def cmd_create_task(conn: sqlite3.Connection, data_dir: str, payload: dict, *, p
     sid = (payload.get("session_id") or "").strip()
     cwd = selected[0] if selected else ""
     folders = json.dumps(selected[1:],ensure_ascii=False)
+    idem = (payload.get("idempotency_key") or "").strip()
+    if len(idem) > 240:
+        raise ValueError("任务派发标识过长")
+    if idem:
+        prior = conn.execute("SELECT * FROM tasks WHERE idempotency_key=?", (idem,)).fetchone()
+        if prior:
+            same = (prior["project_id"] == project_id and prior["prompt"] == prompt and
+                    prior["engine"] == engine and prior["cwd"] == cwd and
+                    prior["session_id"] == sid)
+            if not same:
+                raise ValueError("同一任务标识对应的请求内容已变化，请生成新的任务标识")
+            return {"ok": True, "deduplicated": True, "task": hs.row_to_task(prior), "run": None}
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     if returned:
@@ -1923,13 +1991,26 @@ def cmd_create_task(conn: sqlite3.Connection, data_dir: str, payload: dict, *, p
         collaboration.continue_task(conn,tid,source,project_id,payload.get("expected_job_id"),
                                     (engine,sid,prompt,model,effort,cwd,folders))
     else:
-        conn.execute("""INSERT INTO tasks (
-            id,project_id,title,prompt,engine,model,reasoning_effort,status,session_id,job_id,
-            parent_task_id,handoff_from_session,handoff_from_job,result_summary,created_at,updated_at,
-            cwd,extra_dirs_json,round_no) VALUES (?,?,?,?,?,?,?,'todo',?,'',?,?,?,'',?,?,?,?,?)""",
-            (tid,project_id,title,prompt,engine,model,effort,sid,
-             payload.get("parent_task_id",""),payload.get("handoff_from_session",""),
-             payload.get("handoff_from_job",""),ts,ts,cwd,folders,int(bool(mode))))
+        try:
+            conn.execute("""INSERT INTO tasks (
+                id,project_id,title,prompt,engine,model,reasoning_effort,status,session_id,job_id,
+                parent_task_id,handoff_from_session,handoff_from_job,result_summary,created_at,updated_at,
+                cwd,extra_dirs_json,round_no,idempotency_key) VALUES (?,?,?,?,?,?,?,'todo',?,'',?,?,?,'',?,?,?,?,?,?)""",
+                (tid,project_id,title,prompt,engine,model,effort,sid,
+                 payload.get("parent_task_id",""),payload.get("handoff_from_session",""),
+                 payload.get("handoff_from_job",""),ts,ts,cwd,folders,int(bool(mode)),idem))
+        except sqlite3.IntegrityError:
+            if not idem:
+                raise
+            conn.rollback()
+            prior = conn.execute("SELECT * FROM tasks WHERE idempotency_key=?", (idem,)).fetchone()
+            if prior:
+                same = (prior["project_id"] == project_id and prior["prompt"] == prompt and
+                        prior["engine"] == engine and prior["cwd"] == cwd and
+                        prior["session_id"] == sid)
+                if same:
+                    return {"ok": True, "deduplicated": True, "task": hs.row_to_task(prior), "run": None}
+            raise ValueError("同一任务标识对应的请求内容已变化，请生成新的任务标识")
     conn.execute("""UPDATE tasks SET relay_mode=?,round_source=?,return_job_id=? WHERE id=?""",
                  (mode,source,returned,tid))
     if not payload.get("run_immediately"):
@@ -1965,6 +2046,7 @@ def cmd_update_task(conn: sqlite3.Connection, payload: dict) -> dict:
     if status not in ("todo", "done", "failed"):
         raise ValueError("任务状态无效")
     project_id = (payload.get("project_id") or row["project_id"]).strip()
+    project_id = hs.project_ref(conn, project_id)
     ts = hs.now_iso()
     with conn:
         changed=conn.execute(
@@ -2175,6 +2257,7 @@ def cmd_handoff(conn, data_dir, payload):
         "parent_task_id":payload.get("parent_task_id",""),
         "handoff_from_session":f"{src}:{sid}" if sid else "",
         "handoff_from_job":payload.get("source_job_id",""),
+        "idempotency_key":payload.get("idempotency_key",""),
         "run_immediately":payload.get("run_immediately",True),
     })
 

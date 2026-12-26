@@ -420,6 +420,7 @@ def _initialize(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_return_job ON jobs(return_job_id) WHERE return_job_id!=''")
     # Create this only after legacy databases have received the new column.
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency ON jobs(idempotency_key) WHERE idempotency_key!=''")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key) WHERE idempotency_key!=''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_source_job ON tasks(handoff_from_job)")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_fork_source ON jobs(fork_from_job) WHERE fork_from_job!=''")
     migrate_taxonomy_v4(conn)
@@ -652,6 +653,27 @@ def assert_visible(db,key):
             (SELECT ?||root FROM poly_members WHERE native=?) LIMIT 1""",
             (LIBRARY+key,LIBRARY,key)).fetchone():
         raise ValueError("会话已归档或删除，请先从设置中恢复。")
+
+
+def project_ref(db, project_id: str | None, *, allow_unassigned: bool = True,
+                allow_hidden_existing: bool = False) -> str:
+    """Validate a project reference before any durable write.
+
+    ``unassigned`` is a deliberate virtual bucket used by legacy handoffs.
+    Every other reference must resolve to a visible project row.  Keeping this
+    check in the shared store prevents individual write paths from accepting
+    different notions of a valid project.
+    """
+    pid = (project_id or "").strip()
+    if allow_unassigned and pid == "unassigned":
+        return pid
+    if not pid:
+        raise ValueError("项目不能为空")
+    clause = "" if allow_hidden_existing else " AND hidden=0"
+    row = db.execute(f"SELECT id FROM projects WHERE id=?{clause}", (pid,)).fetchone()
+    if not row:
+        raise ValueError(f"项目不存在或已隐藏：{pid}")
+    return pid
 
 
 class HubLockBusyError(RuntimeError):

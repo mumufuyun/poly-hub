@@ -19,7 +19,7 @@ function time(iso: string) {
 export function taskRecords(data: Dashboard, scoped: Task[], paged=false) {
   function card(t: Task) {
     const prompt = promptText(t.prompt || "");
-    const blocked = t.standalone || t.status === "running";
+    const blocked = t.standalone || t.status === "running" || t.status === "waiting";
     const run = !t.standalone && (t.status === "todo" || t.status === "failed");
     const result = t.status === "done";
     return html`<article class="task" data-ref-cwd="${t.cwd}">

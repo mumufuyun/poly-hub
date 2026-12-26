@@ -16,7 +16,7 @@ def page(conn, payload, projects, allowed, labels):
     query = payload.get("query", "")
     if type(limit) is not int or not 1 <= limit <= 30:
         raise ValueError("每页可读取 1 到 30 条任务")
-    if status not in ("all", "todo", "running", "failed", "done", "cancelled"):
+    if status not in ("all", "todo", "running", "waiting", "failed", "done", "cancelled"):
         raise ValueError("任务状态无效")
     if engine != "all" and engine not in labels:
         raise ValueError("未知助手")
@@ -62,7 +62,8 @@ def page(conn, payload, projects, allowed, labels):
                  0, '', 1
             FROM jobs
            WHERE task_id='' AND step_index<0
-             AND NOT EXISTS (SELECT 1 FROM studio_parts p WHERE p.job=jobs.id AND p.role='planner')
+             AND NOT EXISTS (SELECT 1 FROM studio_parts p WHERE p.job=jobs.id
+                              AND p.role IN ('planner','delegate','internal_summary'))
         )"""
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)

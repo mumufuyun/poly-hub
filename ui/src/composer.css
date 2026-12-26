@@ -21,6 +21,32 @@
   border-color:color-mix(in srgb,var(--ink) 28%,var(--surface));
   box-shadow:0 1px 3px #161b220b,0 6px 22px #161b220a;
 }
+.composer.drag-over {
+  border-color:var(--brand);
+  box-shadow:0 0 0 3px var(--accent-bg),0 6px 22px #161b220a;
+}
+.attachment-input { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+.attach-button { color:var(--sub); flex:none; }
+.attach-button:hover { color:var(--ink); background:var(--hover); }
+.attachment-chips {
+  display:flex; flex-wrap:wrap; gap:7px; margin:1px 3px 7px; min-width:0;
+}
+.attachment-chip {
+  display:flex; align-items:center; gap:7px; min-width:0; max-width:min(100%,300px);
+  padding:5px 6px; border:1px solid var(--border); border-radius:10px; background:var(--soft);
+}
+.attachment-chip img,.attachment-file {
+  width:32px; height:32px; flex:none; border-radius:6px; object-fit:cover;
+}
+.attachment-file {
+  display:grid; place-items:center; background:var(--surface); color:var(--sub); font-size:9px;
+  font-weight:650; letter-spacing:.02em; border:1px solid var(--border);
+}
+.attachment-copy { min-width:0; display:grid; gap:1px; line-height:1.25; }
+.attachment-name { min-width:0; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+.attachment-copy small { color:var(--sub); font-size:10px; }
+.attachment-chip>button { width:24px; height:24px; min-height:24px; padding:0; color:var(--muted); flex:none; }
+.attachment-chip>button:hover { color:var(--ink); background:var(--hover); }
 .composer textarea, .composer input {
   padding:4px; border:none; border-radius:0; outline:none;
   background:none; display:block; box-shadow:none;
@@ -148,6 +174,8 @@
   #single-target .picker:not(.engine-picker) select { padding-inline:4px 18px; }
   #single-target .picker:not(.engine-picker)>svg:last-child { right:3px; }
   .entry-bar .buttons, #continue-form .reply-actions { gap:1px; }
+  .attachment-chip { max-width:100%; }
+  .attachment-name { max-width:140px; }
   #continue-form #ask-once { width:26px; }
   #new-form [data-action=mode]>span { display:none; }
 }

@@ -17,7 +17,7 @@ import {
   registerAppResource,
   registerAppTool,
 } from "@modelcontextprotocol/ext-apps/server";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -76,6 +76,20 @@ const desktopDefault = path.join(os.homedir(), ".gemini", "antigravity", "plugin
 const DATA_DIR = path.resolve(requestedDir) === cliDefault &&
   !existsSync(path.join(cliDefault,"agent_hub.sqlite3"))
     ? desktopDefault : requestedDir;
+
+async function importAttachment({name,mime,data}) {
+  const encoded=String(data||"").replace(/^data:[^;]+;base64,/i,"");
+  if(!encoded||encoded.length>32_000_000||!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length%4===1)
+    throw new Error("附件数据无效或超过 20 MB");
+  const bytes=Buffer.from(encoded,"base64");
+  if(!bytes.length||bytes.length>20*1024*1024)throw new Error("附件为空或超过 20 MB");
+  const safe=path.basename(String(name||"附件")).replace(/[^\p{L}\p{N}._-]+/gu,"_").slice(0,120)||"附件";
+  const dir=path.join(DATA_DIR,"attachments");
+  await fs.mkdir(dir,{recursive:true,mode:0o700});
+  const target=path.join(dir,`${Date.now()}-${randomUUID()}-${safe}`);
+  await fs.writeFile(target,bytes,{mode:0o600});
+  return {ok:true,path:target,name:String(name||safe),mime:String(mime||"application/octet-stream"),size:bytes.length};
+}
 
 async function callBridge(subcmd, args = []) {
   // Send large or private payloads through stdin, never as command line arguments.
@@ -515,6 +529,18 @@ registerAppOnlyTool(
 
 registerAppOnlyTool(
   server,
+  "app_import_attachment",
+  "Save a user-selected local attachment for the current Poly Hub task",
+  z.object({
+    name:z.string().min(1).max(240),
+    mime:z.string().max(160).optional(),
+    data:z.string().min(1).max(32_000_000),
+  }).strict(),
+  async (args) => importAttachment(args)
+);
+
+registerAppOnlyTool(
+  server,
   "app_dispatch",
   "Dispatch a new task or continue an existing session in background",
   z.object({
@@ -531,6 +557,7 @@ registerAppOnlyTool(
     model: z.string().optional(),
     reasoning_effort: z.string().optional(),
     task_id: z.string().optional(),
+    idempotency_key: z.string().min(8).max(240).optional(),
   }),
   async (args) => callBridge("dispatch", ["--payload", JSON.stringify(args)])
 );
@@ -576,6 +603,7 @@ registerAppOnlyTool(
     cwd: z.string().optional(),
     extra_dirs: z.array(z.string()).optional(),
     run_immediately: z.boolean().optional(),
+    idempotency_key: z.string().min(8).max(240).optional(),
   }),
   async (args) => callBridge("create-task", ["--payload", JSON.stringify(args)])
 );
@@ -642,6 +670,7 @@ registerAppOnlyTool(
     cwd: z.string().optional(),
     extra_dirs: z.array(z.string()).optional(),
     run_immediately: z.boolean().optional(),
+    idempotency_key: z.string().min(8).max(240).optional(),
   }),
   async (args) => callBridge("handoff-task", ["--payload", JSON.stringify(args)])
 );
@@ -715,7 +744,7 @@ privateAction("app_poly_send", "Send one turn, switch assistant or make a one-of
   version:z.number().int().nonnegative(),kind:z.enum(["say","call","native"]),
   continuation_mode:z.enum(["auto","reuse","new","fork"]).default("auto"),
   prompt:z.string().max(48000).regex(/\S/),include:z.boolean().optional(),
-  model:z.string().optional(),reasoning_effort:z.string().optional()
+  model:z.string().optional(),reasoning_effort:z.string().optional(),extra_dirs:z.array(z.string()).max(16).optional()
 }).strict(),"poly-send");
 privateAction("app_fork_codex", "Fork a Codex conversation after a confirmed active-writer failure", z.object({
   job_id: z.string().min(1)
@@ -723,6 +752,7 @@ privateAction("app_fork_codex", "Fork a Codex conversation after a confirmed act
 privateAction("app_workflow", "Save or launch a sequence of harness steps", z.object({
   workspace_approval: legacyWorkspaceApproval,
   project_id: z.string(), prompt: z.string().min(1).max(12000),
+  idempotency_key: z.string().min(8).max(240).optional(),
   cwd: z.string().optional(), extra_dirs: z.array(z.string()).optional(),
   session_id: z.string().optional(), run_immediately: z.boolean(),
   steps: z.array(z.object({
@@ -740,7 +770,7 @@ privateAction("app_task_detail", "Read a task, linked transfers and stage attemp
 privateAction("app_task_records", "Search standalone executions and workflows together", z.object({
   project_id:z.string().optional(), query:z.string().max(240).optional(),
   engine:z.union([engineId,z.literal("all")]).optional(),
-  status:z.enum(["all","todo","running","failed","done","cancelled"]).optional(),
+  status:z.enum(["all","todo","running","waiting","failed","done","cancelled"]).optional(),
   limit:z.number().int().min(1).max(30).optional(),
   before:z.object({updated_at:z.string().min(1),id:z.string().min(1)}).strict().optional(),
 }).strict(), "task-records");

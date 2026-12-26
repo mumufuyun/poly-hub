@@ -23,6 +23,10 @@ MARKS=re.compile(r'```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|``(?:[^`\n]|`(?!`))
 MAX=8
 
 
+class PlanCancelled(Exception):
+    """The user closed the plan confirmation without starting execution."""
+
+
 def names(text):
     return [NAMES[m[1].lower()] for m in MARKS.finditer(text) if m[1]]
 
@@ -91,7 +95,7 @@ def handle(api,db,directory,p):
     spec=dict(p,kind=kind,prompt=prompt,mention=seats,routes=modes,context_mode="mentions")
     if "retry_graph" in p or str(p.get("token","")).startswith("mention-retry:"):raise ValueError("无效协作请求")
     if key:
-        if p.get("cwd") or p.get("extra_dirs"):raise ValueError("已有会话沿用当前工作目录")
+        if p.get("cwd"):raise ValueError("已有会话沿用当前工作目录")
         result=poly.send(api,db,directory,spec)
     else:
         pid=p["project_id"]
@@ -446,7 +450,7 @@ def confirm_plan(db,lead,run,data,steps):
     detail=format_plan_preview(data,steps)
     answer=live_input.ask(db,lead["id"],"请确认编排方案",detail,options=[PLAN_CONFIRM],kind="ask",fixed=False)
     if answer is None:
-        raise ValueError("已取消本次编排，未派发子任务")
+        raise PlanCancelled("已取消本次编排，未派发子任务")
     text=answer.strip()
     if text in PLAN_AFFIRMATIVES or text.lower() in PLAN_AFFIRMATIVES:
         return True,""
