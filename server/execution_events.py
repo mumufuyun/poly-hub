@@ -12,7 +12,49 @@ import hub_store as hs
 MAX_FIELD = 12000
 MAX_EVENTS = 160
 _BROKEN = re.compile(r"[\ud800-\udfff]")
+
+# Codex emits a lifecycle item named ``userMessage`` for the submitted turn.
+# It is an internal transport marker, not an execution result.  The user
+# prompt already lives in the Poly timeline and must not be shown again in
+# the progress card.
+_INPUT_EVENT_NAME = re.compile(r"^user[ _-]?message$", re.I)
+_ENGINE_EVENT_NAMES = {"codex", "antigravity", "kimi code", "deepseek harness"}
 _PRIVATE = re.compile(r"reasoning|thinking|thought|raw[_-]?input", re.I)
+
+def _compact(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+def _job_prompt(db: sqlite3.Connection, job: str) -> str:
+    try:
+        row = db.execute("SELECT prompt FROM jobs WHERE id=?", (job,)).fetchone()
+    except sqlite3.Error:
+        return ""
+    if not row:
+        return ""
+    try:
+        return str(row["prompt"] or "")
+    except (KeyError, TypeError, IndexError):
+        return str(row[0] or "")
+
+def _is_internal_input(event: dict[str, Any], prompt: str = "") -> bool:
+    name = _compact(event.get("name"))
+    if _INPUT_EVENT_NAME.fullmatch(name):
+        return True
+    # Older rows can contain the prompt as a completed Codex status item.
+    # Filter only exact prompt echoes from a known harness status event so a
+    # real assistant result containing similar text is retained.
+    if (prompt and event.get("kind") == "status" and
+            _compact(event.get("status")).lower() in {"completed", "done"} and
+            name.lower() in _ENGINE_EVENT_NAMES and
+            _compact(event.get("text") or event.get("output")) == _compact(prompt)):
+        return True
+    return False
+
+def _visible_events(db: sqlite3.Connection, job: str, events: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    prompt = _job_prompt(db, job)
+    return [event for event in events
+            if not _PRIVATE.search(str(event.get("kind") or ""))
+            and not _is_internal_input(event, prompt)][:limit]
 
 
 def _private_event(item: dict) -> bool:
@@ -56,6 +98,8 @@ def append(db: sqlite3.Connection, job: str, *, source: str, kind: str,
     """Keep the legacy input argument for compatibility, never persist tool arguments."""
     if not job or not kind or _PRIVATE.search(kind):
         return 0
+    if kind == "status" and _INPUT_EVENT_NAME.fullmatch(_compact(name)):
+        return 0
     row = (
         job, hs.now_iso(), _text(source, 80), _text(kind, 80), _text(name, 240),
         _text(status, 120), _text(text), "", _text(output), _text(path, 2000),
@@ -70,11 +114,13 @@ def append(db: sqlite3.Connection, job: str, *, source: str, kind: str,
 
 def read(db: sqlite3.Connection, job: str, limit: int = MAX_EVENTS) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit or MAX_EVENTS), MAX_EVENTS))
+    # Read a little extra so old internal markers do not consume the visible
+    # event budget.  The final filter also removes exact prompt echoes.
     rows = db.execute(
-        """SELECT seq,job,at,source,kind,name,status,text,'' AS input,output,path
-           FROM execution_events WHERE job=? ORDER BY seq DESC LIMIT ?""", (job, limit)
+        """SELECT seq,job,at,source,kind,name,status,text,input,output,path
+           FROM execution_events WHERE job=? ORDER BY seq DESC LIMIT ?""", (job, min(limit * 2, MAX_EVENTS * 2))
     ).fetchall()
-    return [dict(r) for r in reversed(rows) if not _PRIVATE.search(r["kind"])]
+    return _visible_events(db, job, [dict(r) for r in reversed(rows)], limit)
 
 
 def _trace_events(job: str, engine: str, trace: Any, limit: int) -> list[dict[str, Any]]:
@@ -97,7 +143,7 @@ def snapshot(db: sqlite3.Connection, job: str, *, engine: str = "", status: str 
              started_at: str = "", limit: int = MAX_EVENTS, trace: Any = None) -> dict[str, Any]:
     events = read(db, job, limit)
     if not events:
-        events = _trace_events(job, engine, trace, limit)
+        events = _visible_events(db, job, _trace_events(job, engine, trace, limit), limit)
     counts: dict[str, int] = {}
     for event in events:
         counts[event["kind"]] = counts.get(event["kind"], 0) + 1

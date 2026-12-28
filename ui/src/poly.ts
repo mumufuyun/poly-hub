@@ -47,6 +47,22 @@ function progressTime(value:string){
   const parsed=Date.parse(value||"");
   return Number.isFinite(parsed)?new Date(parsed).toLocaleTimeString("zh-CN",{hour12:false}):value?.slice(11,19)||"";
 }
+function executionEvents(e:Entry){
+  // The server filters these markers. Keep a defensive UI filter so an older
+  // snapshot cannot expose the transport's userMessage or echo the prompt.
+  const prompt=(e.prompt||"").replace(/\s+/g," ").trim();
+  return (e.live_execution?.events||[]).filter(event=>{
+    const name=(event.name||"").replace(/[ _-]/g,"").toLowerCase();
+    if(name==="usermessage")return false;
+    const text=(event.text||event.output||"").replace(/\s+/g," ").trim();
+    const state=(event.status||"").toLowerCase();
+    return !(prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
+      ["codex","antigravity","kimicode","deepseekharness"].includes(name)&&text===prompt);
+  });
+}
+function runStateCaption(state:string){
+  return ({queued:"已提交",running:"执行中",waiting:"等待确认",done:"已完成",completed:"已完成",failed:"执行失败",cancelled:"已停止"} as Record<string,string>)[state]||"执行中";
+}
 // The disclosure and stop control are siblings. A stop click cannot navigate
 // or expand the wrong task, even with multiple runs inside one conversation.
 function runLine(e:Entry,room:Room){
@@ -57,11 +73,10 @@ function runLine(e:Entry,room:Room){
   const state=step?.status||e.status;
   const target=step?(step.sid?engine+":"+step.sid:""):hasThread(e,room)?e.native:"";
   const model=[step?.model||(!step&&e.model),step?.reasoning_effort||(!step&&e.reasoning_effort)].filter(Boolean).join(" · ");
-  const caption=e.native_delivery?.waiting??(phase?deliveryCaptions[phase]:state==="queued"?"等待执行":"执行中");
+  const caption=e.native_delivery?.waiting??(phase?deliveryCaptions[phase]:runStateCaption(state));
   const status=step?.stop_state||e.stop_state;
-  const live=e.live_execution;
-  const liveCurrent=live?.current||live?.notice||"";
-  const label=phase==="withdraw"?caption:stopping(status)||(liveCurrent||((step?.task&&state==="running")?step.task:caption));
+  const events=executionEvents(e);
+  const label=phase==="withdraw"?caption:stopping(status)||caption;
   const controls="run-details-"+e.seq;
   const external=phase==="active";
   return html`<div class="poly-answer" data-seq="${e.seq}">
@@ -71,7 +86,7 @@ function runLine(e:Entry,room:Room){
                 aria-expanded="true" aria-controls="${controls}" title="收起执行过程" aria-description="执行过程">
           ${engineIcon(engine,16)}<b>${engines[engine]}</b><i class="status ${state}" aria-hidden="true"></i>
           <span class="run-caption clip" role="status">${label}</span>
-          ${live?.total&&html`<span class="run-live-count" role="status">${live.total} 条事件</span>`}
+          ${events.length&&html`<span class="run-live-count" role="status">${events.length} 条事件</span>`}
           ${icon("right",14)}
         </button>
         ${id&&html`<div class="turn-actions" data-turn-job="${id}" data-turn-title="${(step?.task||e.prompt).slice(0,80)}"
@@ -80,10 +95,10 @@ function runLine(e:Entry,room:Room){
       </div>
       <div id="${controls}" class="run-details">
         ${external&&html`<p class="run-help" role="status" hidden>这轮由 Codex 控制。请在 Codex 客户端打开对应会话，点击停止。</p>`}
-        ${live?.events?.length&&html`<section class="live-execution" aria-label="执行进度">
+        ${events.length&&html`<section class="live-execution" aria-label="执行进度">
           <header class="live-execution-head"><b>执行进度</b></header>
           <div class="live-events">
-            ${live.events.map(event=>html`<article class="live-event ${event.kind}">
+            ${events.map(event=>html`<article class="live-event ${event.kind}">
               <div class="live-event-top"><span>${progressLabel(event.kind)}${event.name?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
               ${progressBody(event)&&html`<pre>${progressBody(event)}</pre>`}
             </article>`)}

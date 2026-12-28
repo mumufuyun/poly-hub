@@ -108,6 +108,28 @@ class ExecutionProgress(unittest.TestCase):
                              ["status", "status", "tool_call", "tool_result", "status", "status"])
             self.assertEqual(snap["events"][3]["output"], "/tmp")
 
+    def test_user_message_markers_and_prompt_echoes_are_hidden(self):
+        with tempfile.TemporaryDirectory() as path:
+            db = hs.open_db(path)
+            prompt = "做两个调整，适当增加光子支持的数量"
+            with db:
+                db.execute(
+                    "INSERT INTO jobs(id,engine,cwd,prompt,status,created_at) VALUES(?,?,?,?,?,?)",
+                    ("job", "codex", path, prompt, "running", "now"),
+                )
+            # New transport marker is rejected at write time. The second row
+            # simulates a legacy status event that echoed the submitted prompt.
+            self.assertEqual(progress.append(db, "job", source="codex", kind="status",
+                                             name="userMessage", status="completed"), 0)
+            progress.append(db, "job", source="codex", kind="status", name="Codex",
+                            status="completed", text=prompt)
+            progress.append(db, "job", source="codex", kind="tool_call", name="执行命令",
+                            status="in_progress")
+            snap = progress.snapshot(db, "job", engine="codex", status="running")
+            self.assertEqual([row["kind"] for row in snap["events"]], ["tool_call"])
+            self.assertEqual(snap["total"], 1)
+            self.assertEqual(snap["current"], "执行命令")
+
 
 if __name__ == "__main__":
     unittest.main()
