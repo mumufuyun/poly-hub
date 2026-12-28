@@ -117,7 +117,7 @@ def read(db: sqlite3.Connection, job: str, limit: int = MAX_EVENTS) -> list[dict
     # Read a little extra so old internal markers do not consume the visible
     # event budget.  The final filter also removes exact prompt echoes.
     rows = db.execute(
-        """SELECT seq,job,at,source,kind,name,status,text,input,output,path
+        """SELECT seq,job,at,source,kind,name,status,text,'' AS input,output,path
            FROM execution_events WHERE job=? ORDER BY seq DESC LIMIT ?""", (job, min(limit * 2, MAX_EVENTS * 2))
     ).fetchall()
     return _visible_events(db, job, [dict(r) for r in reversed(rows)], limit)
