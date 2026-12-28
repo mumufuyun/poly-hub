@@ -64,7 +64,7 @@ type Conversation = {
   focusLatest?: boolean;
 };
 type Cursor={range?:[number,number];direction?:"forward"|"backward"|"none";scroll?:number;left?:number};
-type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];skills?:PickedSkill[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number;attachments?:Attachment[]};
+type Draft=Cursor & {intent?:Intent;text:string;routes?:string[];skills?:PickedSkill[];engine:Engine;dest?:string;share?:boolean;reference?:ReplyDraft;anchor?:number;attachments?:Attachment[];sent?:boolean};
 type NativeSnapshot={
   fresh:Draft;search:Cursor & {text:string};filtersOpen:boolean;focus?:"reply"|"new"|"search"|"stream";
   viewport:ReturnType<ReadingPane["view"]["snapshot"]>;
@@ -230,6 +230,8 @@ const progressView=new SessionProgress(()=>{if(current)drawControls(current)});
 let documentScope: string | undefined;
 const flow=new FlowEditor(e=>tool<Catalog>("app_list_models",{engine:e}),drawComposer);
 function formFor(field:HTMLTextAreaElement){return field.closest<HTMLFormElement>("form")!}
+function normalizeDraftText(value:string){return value.replace(/\r\n?/g,"\n").trim()}
+function sameDraftText(a:string,b:string){return normalizeDraftText(a)===normalizeDraftText(b)}
 function hasDraft(field:HTMLTextAreaElement){return !!field.value||!!at.skills(field).length||attachments.has(formFor(field))}
 function extraDirectories(form:HTMLFormElement,base:string[]=[]){
   return [...new Set([...base,...attachments.directories(form)])];
@@ -319,12 +321,17 @@ listen(stream,"scroll",requestAway);
 listen(window,"resize",requestAway);
 const reading=new ReadingPane();
 const attachments=new Attachments(tool,notify,()=>{
+  markCurrentDraftEdited();
   reading.view.reflow();
   if(current)drawControls(current);
 });
 // Embedded WebKit can defer ResizeObserver while the host is backgrounded.
 // Keep the last reply in sight as the draft gains or loses a line.
 draft.addEventListener("input",()=>{
+  // A submitted snapshot is only eligible for active-echo suppression until
+  // the user edits it. This keeps an intentionally repeated prompt as a real
+  // draft even when it matches the currently running turn.
+  markCurrentDraftEdited();
   if(current?.poly)current.anchor=draft.value.trim()?current.anchor??visibleReply(current.poly):undefined;
   reading.view.reflow();
 });
@@ -930,6 +937,11 @@ const sessionMenu = new SessionMenu<Conversation>(button=>{
 });
 let detailVersion = 0;
 const drafts = new Map<string,Draft>(restore?.drafts);
+function markCurrentDraftEdited(){
+  if(!current)return;
+  const saved=drafts.get(current.key);
+  if(saved?.sent)saved.sent=false;
+}
 
 function titleFor(c: Conversation) {
   return c.session?.title || (c.job && promptText(c.job.prompt).split("\n")[0].slice(0, 72)) || "执行日志";
@@ -1417,14 +1429,20 @@ function replyDraft(c:Conversation):Draft{
     dest:c.dest,share:includeContext.checked,reference:c.reference,anchor:c.anchor,
     attachments:attachments.snapshot(continuation),...cursor(draft)};
 }
+function markDraftSent(c:Conversation,text:string,intent?:Intent,skills:PickedSkill[]=[]){
+  const saved=drafts.get(c.key);
+  const snapshot=saved?.text!==undefined&&sameDraftText(saved.text,text)?saved:replyDraft(c);
+  drafts.set(c.key,{...snapshot,text, intent, skills, sent:true});
+}
 function switchView(c?: Conversation,resuming=false) {
   management=undefined;
   if(current?.key!==c?.key)files.close();
   if (current) {
     if(!current.job)reading.view.leave(current.key,current.detail,current.turnCount);
-    if (hasDraft(draft) || current.intent || current.reference || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine)
-      drafts.set(current.key,replyDraft(current));
-    else drafts.delete(current.key);
+    if (hasDraft(draft) || current.intent || current.reference || !includeContext.checked || current.dest!==undefined || replyEngine.value!==current.engine){
+      const sent=drafts.get(current.key)?.sent===true;
+      drafts.set(current.key,{...replyDraft(current),...(sent?{sent:true}:{})});
+    } else drafts.delete(current.key);
   }
   detailVersion++;
   studio.leave();
@@ -1442,15 +1460,22 @@ function switchView(c?: Conversation,resuming=false) {
   at.close();
   const saved = drafts.get(c.key);
   if(!c.job&&!c.detail)c.turnCount=reading.view.limit(c.key);
-  c.dest=saved?.dest;
-  c.intent=saved?.intent;
-  c.reference=saved?.reference;
-  c.anchor=saved?.anchor;
-  includeContext.checked=saved?.share??true;
-  draft.value = saved?.text ?? "";
-  attachments.restore(continuation,saved?.attachments);
-  at.restoreRoutes(draft,saved?.routes,saved?.skills);
-  setEngine(replyEngine, saved?.engine ?? c.engine);
+  // A Poly main room already renders the submitted prompt as a user bubble.
+  // Do not restore that same prompt into the composer while its turn is still
+  // active. Native-session views keep their pending draft until the receipt.
+  const activeEcho=!!(c.poly&&saved?.sent&&saved.text&&c.poly.events?.some(e=>
+    ["queued","running","waiting"].includes(e.status)&&sameDraftText(saved.text,e.prompt)));
+  if(activeEcho)drafts.delete(c.key);
+  const visibleSaved=activeEcho?undefined:saved;
+  c.dest=visibleSaved?.dest;
+  c.intent=visibleSaved?.intent;
+  c.reference=visibleSaved?.reference;
+  c.anchor=visibleSaved?.anchor;
+  includeContext.checked=visibleSaved?.share??true;
+  draft.value = visibleSaved?.text ?? "";
+  attachments.restore(continuation,visibleSaved?.attachments);
+  at.restoreRoutes(draft,visibleSaved?.routes,visibleSaved?.skills);
+  setEngine(replyEngine, visibleSaved?.engine ?? c.engine);
   paint("detail-error",html``);
   byId<HTMLDetailsElement>("history").open = false;
   byId<HTMLDetailsElement>("log-block").open = false;
@@ -1462,7 +1487,7 @@ function switchView(c?: Conversation,resuming=false) {
   // Repaint the exact frame we had. The normal poll will advance it without
   // re-opening a job, changing the project or starting another detail read.
   if(resuming)return;
-  restoreCursor(draft,saved);
+  restoreCursor(draft,visibleSaved);
   reading.focusForReading();
   // app_job_status already returned the complete record for a direct open.
   // Dispatch responses still need their first job poll.
@@ -1853,6 +1878,7 @@ async function runAction(action: string, id: string, item=current,jobId="") {
       else{item.dest=resumeDestination(item);setupChoices(replyEngine)}
     }else if(action==="turn-steer"||action==="turn-after"){
       if(item.reference&&action==="turn-steer")throw Error("引用将作为下一轮发送。如需补充本轮，请先取消引用");
+      markCurrentDraftEdited();
       item.intent=turns.bind(action==="turn-steer"?"steer":"after",id);
     }
     drawControls(item);
@@ -2206,11 +2232,11 @@ async function runAction(action: string, id: string, item=current,jobId="") {
 
 function finishDraft(c:Conversation,text:string,intent?:Intent,resetRoute=false,skills:PickedSkill[]=[]){
   const saved=drafts.get(c.key);
-  if(saved?.text===text&&saved.intent===intent&&JSON.stringify(saved.skills||[])===JSON.stringify(skills))drafts.delete(c.key);
+  if(saved?.text!==undefined&&sameDraftText(saved.text,text)&&saved.intent===intent&&JSON.stringify(saved.skills||[])===JSON.stringify(skills))drafts.delete(c.key);
   else if(saved?.intent===intent&&saved)saved.intent=undefined;
   if(current?.key!==c.key||current.intent!==intent)return;
   current.intent=undefined;
-  if(draft.value===text&&JSON.stringify(at.skills(draft))===JSON.stringify(skills)){
+  if(sameDraftText(draft.value,text)&&JSON.stringify(at.skills(draft))===JSON.stringify(skills)){
     draft.value="";at.restoreRoutes(draft);
     attachments.clear(continuation);
     current.anchor=undefined;
@@ -2306,7 +2332,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
     const r=await tool<{task:Task;run?:{ok:boolean;error?:string}}>("app_workflow",{
       project_id,prompt:flowPrompt,steps,session_id:flow.origin||undefined,cwd:selected[0],extra_dirs:paths.length?selected.slice(1):extra,
       idempotency_key:requestId(),run_immediately:run});
-    if(newPrompt.value===fd.get("prompt")){newPrompt.value="";attachments.clear(newForm)}
+    if(sameDraftText(newPrompt.value,String(fd.get("prompt")||""))){newPrompt.value="";attachments.clear(newForm)}
     if(r.run?.ok===false)notify(r.run.error||"启动失败");
     if(current===origin&&!hasDraft(newPrompt)&&flow.active&&!drawer.open&&!modal.open)showTrace(r.task.id);
     await refresh();return;
@@ -2353,7 +2379,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
   const invited=nativeOnly?[]:mentions(prompt);
   const routed=attachments.withPrompt(form,at.encode(field,prompt,engine as Engine,invited));
   const sameSkills=(other:PickedSkill[]=[])=>JSON.stringify(other)===JSON.stringify(skills);
-  const unchangedDraft=()=>field.value===prompt&&sameSkills(at.skills(field));
+  const unchangedDraft=()=>sameDraftText(field.value,prompt)&&sameSkills(at.skills(field));
   const clearSent=()=>{
     field.value="";
     at.restoreRoutes(field);
@@ -2440,6 +2466,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
           ...(quoted?{kind,reply_to:quoted}:anchor?{anchor_seq:anchor}:{})
         };
         if(modern){
+          markDraftSent(target,before,intent,skills);
           const result=await turns.submit(method,args,intent);
           commitChoices();
           if(result.queued){
@@ -2449,6 +2476,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
           }
           job=result.job!;
         }else {
+          markDraftSent(target,before,intent,skills);
           ({job}=await tool<{job:Job}>(method,args));
           commitChoices();
         }
@@ -2456,7 +2484,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
         if(newLock)await refresh(true);
         throw err;
       }finally{if(newLock)pending.delete(newLock)}
-      if(drafts.get(target.key)?.text===before&&sameSkills(drafts.get(target.key)?.skills))drafts.delete(target.key);
+      if(drafts.get(target.key)?.text!==undefined&&sameDraftText(drafts.get(target.key)!.text,before)&&sameSkills(drafts.get(target.key)?.skills))drafts.delete(target.key);
       if(current?.key===target.key){
         target=current;
         const unchanged=unchangedDraft();
@@ -2495,6 +2523,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
         idempotency_key:requestId(), ...choice,
       };
       if(modern){
+        markDraftSent(target,prompt,intent,skills);
         const result=await turns.submit("app_dispatch",args,intent,from.sessionId?undefined:target.job?.id);
         commitChoices();
         if(result.queued){
@@ -2505,6 +2534,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
         started=result.job;
         if(current?.key===target.key&&current.intent===intent)current.intent=undefined;
       }else {
+        markDraftSent(target,prompt,intent,skills);
         started=(await tool<{job:Job}>("app_dispatch",args)).job;
         commitChoices();
       }
@@ -2686,6 +2716,8 @@ listen(document,"submit", event => {
 
 listen(document,"change", event => {
   const el = event.target as HTMLSelectElement;
+  if(current&&(el===replyTarget||event.target===includeContext||el===replyEngine||el.name==="model"||el.name==="reasoning_effort"))
+    markCurrentDraftEdited();
   if(current&&el===replyTarget){
     current.dest=el.value;
     if(current.reference)current.reference.manual=true;

@@ -155,7 +155,43 @@ async function delayed(w,ok){
   console.log('PASS safe defaults, saved preferences, one-time overrides, failed sends and conversation isolation');
 }
 
-setTimeout(()=>delayed(w,assert.ok).then(()=>{
+async function repeatedPromptDraftIsPreserved(){
+  // A running Poly event may have the same wording as a new user draft. The
+  // active-echo cleanup must only remove a snapshot known to be submitted.
+  const source=readFileSync("preview.html","utf8").replace("<script>","<script>window.demoPoly=true;</script><script>",1);
+  const vc=new VirtualConsole();
+  vc.on("jsdomError",e=>{if(!e.message.includes("Could not parse CSS"))failures.push(e.message)});
+  const {window:pw}=new JSDOM(source,{virtualConsole:vc,runScripts:"dangerously",pretendToBeVisual:true,
+    beforeParse(w){Object.assign(w,{TextDecoder,TextEncoder,structuredClone,previewGroups:[],calls:[],
+      matchMedia:()=>({matches:false,addEventListener(){}})});
+      Object.assign(w.HTMLDialogElement.prototype,{showModal(){this.setAttribute("open","")},close(){this.removeAttribute("open")}});
+    }});
+  const pd=pw.document, q=sel=>pd.querySelector(sel), wait=async()=>{for(let i=0;i<90;i++)await Promise.resolve()};
+  const click=async sel=>{const el=q(sel);assert.ok(el,sel);el.click();await wait()};
+  try{
+    await wait();
+    const api=pw.previewApp, original=api.callServerTool.bind(api);
+    const repeated="把这个建议整理成具体的交互方案。";
+    api.callServerTool=async req=>{
+      const result=await original(req);
+      if(req.name==="app_poly_detail"){
+        const event=result.structuredContent?.poly?.events?.find(e=>e.prompt===repeated);
+        if(event)event.status="running";
+      }
+      return result;
+    };
+    await click('button[data-action=session][data-id="codex:codex"]');
+    const draft=pd.querySelector('#continue-form textarea');
+    draft.value=repeated;draft.dispatchEvent(new pw.Event("input",{bubbles:true}));await wait();
+    await click('button[data-action=session][data-id="agy:agy"]');
+    await click('button[data-action=session][data-id="codex:codex"]');
+    assert.equal(draft.value,repeated,"an unsent repeated prompt must survive a session switch");
+  }finally{pw.close()}
+}
+
+setTimeout(()=>delayed(w,assert.ok).then(async()=>{
+  assert.deepEqual(failures,[]);
+  await repeatedPromptDraftIsPreserved();
   assert.deepEqual(failures,[]);
   console.log('PASS independent pending submissions, out-of-order receipts and draft ownership');
 }).catch(error=>{console.error(error,failures);process.exitCode=1}).finally(()=>w.close()),20);
