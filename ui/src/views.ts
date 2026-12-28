@@ -72,7 +72,7 @@ export const shell = html`
         aria-controls="maintenance" aria-expanded="false" data-ready disabled>${icon("settings", 17)}</button>
       <div id="maintenance" hidden>
         <button data-action="new-space">${icon("plus",16)}新建空间</button>
-        <button type="button" id="at-config"><b>@</b>助手默认模型</button>
+        <button type="button" id="at-config"><b>@</b>助手默认设置</button>
         <button data-action="library" data-ready disabled>${icon("archive",16)}归档与回收站</button>
         <button id="show-records" data-action="history-records" data-ready disabled>${icon("clock",16)}执行记录</button>
         <button data-action="refresh">${icon("refresh",16)}手动刷新</button>
@@ -275,21 +275,30 @@ export function filters(active: string, data?: Dashboard) {
   })}`;
 }
 
-type Run = Pick<Job,"status"|"engine"|"created_at"> & Partial<Pick<Job,"started_at"|"finished_at">>;
+type Run = Pick<Job,"status"|"engine"|"created_at"> & Partial<Pick<Job,"started_at"|"finished_at"|"prompt">>;
 export function duration(job: Run) {
   const start = job.started_at || job.created_at;
   return html`<time class="timer" data-start="${isActive(job) ? start : ""}">${elapsed(start, job.finished_at)}</time>`;
 }
 
-export function runStatus(job?:Run,session?:Session) {
+export function runStatus(job?:Run,session?:Session,progress="") {
   const engine=job?.engine??session?.engine;
   const status=job?.status??(session?.live_state==="running"?"running":undefined);
   if(!engine||!status||status==="done"||status==="failed")return html``;
   const active=status!=="cancelled";
   const start=job&&(job.started_at||job.created_at);
-  return html`${active&&html`<i aria-hidden="true" class="status ${status}"></i>`}
-    <span class="job-state" role="status">${engines[engine]} ${jobStates[status]}</span>
-    ${active&&start&&Number.isFinite(Date.parse(start))&&html`<time class="timer" data-start="${start}"></time>`}`;
+  const task=promptText(job?.prompt||session?.title||"").trim();
+  const summary=progress.trim()||session?.live_detail||"正在推进中";
+  return html`<div class="main-run-card" role="status">
+    <div class="main-run-head">
+      <span class="main-run-state">${active&&html`<i aria-hidden="true" class="status ${status}"></i>`}
+        <b>${engines[engine]}</b><span>${jobStates[status]}</span>
+        ${active&&start&&Number.isFinite(Date.parse(start))&&html`<time class="timer" data-start="${start}"></time>`}</span>
+      ${session&&html`<button type="button" class="run-open" data-action="job-session">打开原会话 ${icon("right",12)}</button>`}
+    </div>
+    ${task&&html`<p class="main-run-task">${task}</p>`}
+    <p class="main-run-progress">${summary}</p>
+  </div>`;
 }
 
 export function jobResult(job: Job) {

@@ -337,3 +337,59 @@
 .composer .mention-chip:has(.skill-chip) { max-width:100%; }
 .composer .mention-chip .skill-chip { min-width:0; flex-shrink:1; }
 .composer .skill-chip svg { flex:none; }
+
+/* UI-only composer alignment. Existing controls and submission behavior stay unchanged. */
+:root:not([data-theme="dark"]) .composer {
+  padding: 13px;
+  border-color: #cdd9e6;
+  border-radius: 17px;
+  background: rgba(255, 255, 255, .94);
+  box-shadow: 0 1px 2px #1b2c4510, 0 14px 32px #1b2c4509;
+}
+
+:root:not([data-theme="dark"]) .composer:focus-within {
+  border-color: #8ea8f3;
+  box-shadow: 0 0 0 3px #edf2ff, 0 14px 32px #1b2c4510;
+}
+
+:root:not([data-theme="dark"]) .composer textarea {
+  color: #172237;
+}
+
+:root:not([data-theme="dark"]) .entry-bar,
+:root:not([data-theme="dark"]) #continue-form .reply-bar {
+  padding-top: 8px;
+  border-top: 1px solid #e6ebf2;
+}
+
+:root:not([data-theme="dark"]) #single-target .picker,
+:root:not([data-theme="dark"]) #continue-form .reply-bar .picker {
+  border-radius: 7px;
+}
+
+:root:not([data-theme="dark"]) #single-target .picker:hover,
+:root:not([data-theme="dark"]) .compose-place .picker:hover,
+:root:not([data-theme="dark"]) .compose-place .cwd:hover,
+:root:not([data-theme="dark"]) #continue-form .reply-bar .picker:hover {
+  background: #edf2f7;
+}
+
+:root:not([data-theme="dark"]) #new-form #start,
+:root:not([data-theme="dark"]) #continue-form #send {
+  background: #172237;
+  box-shadow: 0 3px 8px #17223722;
+}
+
+:root:not([data-theme="dark"]) #new-form #start:hover,
+:root:not([data-theme="dark"]) #continue-form #send:hover {
+  background: #2a3b57;
+}
+
+:root:not([data-theme="dark"]) #new-heading {
+  padding-top: 9px;
+}
+
+:root:not([data-theme="dark"]) .compose-place .picker,
+:root:not([data-theme="dark"]) .compose-place .cwd {
+  color: #596a82;
+}

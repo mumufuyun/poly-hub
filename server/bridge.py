@@ -1240,6 +1240,7 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
     active_sessions = sum(1 for s in all_sessions if s.get("is_active"))
     active_jobs = sum(1 for j in all_jobs if j["status"] in ("queued", "running"))
     engines = probe_engines()
+    defaults = mentions.prefs(conn)
 
     return {
         "engines": engines,
@@ -1250,6 +1251,8 @@ def cmd_dashboard(conn: sqlite3.Connection, args: argparse.Namespace) -> dict:
         "sessions": sessions,
         "library_hidden":sorted(session_library.hidden(conn)),
         "turns_version":1, "harness_projects_version":1, "mention_routing":1, "interaction_version":1,"pending_inputs":live_input.pending(conn),
+        "permission_defaults":defaults["permissions"],
+        "assistant_defaults":defaults["agents"],
         "agy_access":(agy_policy.describe(conn,projects,sessions) if first_run.summary(conn)["revision"] and engines.get("agy",{}).get("available")
                       else {"reason":"未检测到 Antigravity 命令行","workspaces":{}}),
         "native_expanded":[r[0] for r in conn.execute(
@@ -1340,12 +1343,11 @@ def cmd_session_detail(conn: sqlite3.Connection, args: argparse.Namespace) -> di
                                       "limited": trace_page.get("limited",False) or b_trace_page.get("limited",False),
                                       "total": trace_page.get("total",0)+b_trace_page.get("total",0)}
     # The client can reuse only the text for this exact source, window and
-    # content. Permissions, assignments, jobs and cross-task links stay live.
-    # Trace evidence is returned on every detail response and can grow while
-    # the visible turn window stays unchanged.  Keep the transcript revision
-    # compatible with existing clients and let the trace payload itself drive
-    # its expandable panel refresh.
-    revision = sha256(json.dumps([engine, sess["id"], bridge_sid, count, turns, steps, page],
+    # content. Trace evidence is also a live surface. A tool call can arrive
+    # while the visible turn window is unchanged, so its compact page metadata
+    # must participate in the revision or the UI will keep an old progress view.
+    revision = sha256(json.dumps([engine, sess["id"], bridge_sid, count, turns, steps, page,
+                                  trace, trace_page],
                                  ensure_ascii=False, separators=(",",":")).encode("utf-8")).hexdigest()
     unchanged = revision == getattr(args, "known_revision", None)
     sess_view["model"] = model
@@ -1624,8 +1626,13 @@ def spawn_job(
     if continuation_mode not in ("auto", "reuse", "new", "fork"):
         raise ValueError("无效的会话模式，请选择继续、新建或 Fork")
 
+    requested_permission = permission_mode
+    if permission_mode == "native":
+        permission_mode = ""
+    if not permission_mode and not task_id and not fork_from_job and continuation_mode!="fork" and not (poly_spec or {}).get("mention"):
+        permission_mode = mentions.default_permission(conn,eng)
     live_input.validate_mode(eng,permission_mode)
-    if permission_mode and (fork_from_job or task_id or continuation_mode=="fork" or (poly_spec or {}).get("mention")):
+    if requested_permission and requested_permission != "native" and (fork_from_job or task_id or continuation_mode=="fork" or (poly_spec or {}).get("mention")):
         raise ValueError("请在单助手对话中指定权限")
     # Callers that may retry after a lost acknowledgement can supply a stable
     # key. Reusing it returns the original durable job instead of creating a

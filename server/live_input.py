@@ -22,8 +22,8 @@ def state(db,jid):
 
 
 def validate_mode(engine,mode):
-    supported={"codex":("ask","read","full"),"agy":("interactive","sandbox","turbo","workspace"),
-               "kimi":("manual",),"deepseek":("interactive",)}
+    supported={"codex":("native","ask","read","full"),"agy":("native","interactive","sandbox","turbo","workspace"),
+               "kimi":("native","manual","full"),"deepseek":("native","interactive","full",)}
     if mode!="" and mode not in supported.get(engine,()):
         raise ValueError("该助手无法应用所选权限，未发送")
 
@@ -141,6 +141,8 @@ def form(db,jid,p,source,*,allow_text=False):
     if sensitive(schema):raise ValueError("请在原助手中输入敏感内容")
     if p.get("mode","form")!="form" or not isinstance(schema,dict):return None
     if empty_object_schema(schema):
+        # An empty form can still ask for control of another application.
+        # The server name alone does not grant that permission.
         message=p.get("message") or p.get("description") or "原生助手请求确认"
         if p.get("serverName"):
             question="确认原生 MCP 授权？"

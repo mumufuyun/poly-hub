@@ -21,6 +21,7 @@ import live_input
 import agy_policy
 import steer
 import execution_control as control
+import execution_events as progress
 
 CANCEL_WAIT=6.0
 
@@ -89,9 +90,10 @@ def permission_options(engine,offered):
 class Session:
     engine="agy"
     label="Antigravity"
-    def __init__(self,db,jid,cmd,cwd,dirs,*,turbo=False):
+    def __init__(self,db,jid,cmd,cwd,dirs,*,turbo=False,explicit_turbo=False):
         self.db,self.jid=db,jid
         self.turbo=turbo
+        self.explicit_turbo=turbo and explicit_turbo
         self.sent=False
         self.sid=""
         self.inbox=queue.Queue()
@@ -106,7 +108,7 @@ class Session:
         argv={"agy":[cmd[0],"acp","--stdio",*additions],"kimi":[cmd[0],"acp"],
               "deepseek":[cmd[0],"--profile","acp"]}[self.engine]
         if turbo:
-            if self.engine!="agy" or dirs:raise ValueError("极速权限范围不匹配")
+            if self.engine!="agy" or (dirs and not self.explicit_turbo):raise ValueError("极速权限范围不匹配")
             argv.append(agy_policy.SWITCH)
         self.proc=subprocess.Popen(argv,cwd=cwd,
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
@@ -181,7 +183,7 @@ class Session:
         if self.turbo and current!="default":
             raise ConnectionError("原生会话使用规划或其他执行模式，不能启用极速")
         if current not in ("default","plan"):
-            raise ConnectionError("沿用原生执行模式")
+            raise ConnectionError("沿用当前执行模式")
         actual=session["models"]
         if model:
             if effort and not model.endswith("-"+effort):
@@ -234,21 +236,32 @@ class Session:
         allowed=False
         asked=False
         choice=options.get("reject_once")
-        if (p.get("sessionId")==self.sid and tool.get("toolCallId") and
-                options.get("allow_once") and fields.get("title") and not self.denied):
-            if self.engine=="deepseek" and not fields.get("rawInput"):
-                raise ConnectionError("缺少本次操作的具体参数，无法确认")
-            offered=[dict(ref=ref,kind=o["kind"],name=o["name"]) for ref,o in rules.items()]
-            asked=True
-            decision=live_input.ask(self.db,self.jid,self.label+" 请求执行一次操作",
-                json.dumps(fields,ensure_ascii=False,indent=2),scope="once",rules=offered)
-            if decision is True:
+        if (self.sid and p.get("sessionId")==self.sid and not self.denied and options.get("allow_once")
+                and isinstance(tool.get("toolCallId"),str) and tool["toolCallId"].strip()
+                and isinstance(fields.get("title"),str) and fields["title"].strip()):
+            # Only an explicit Turbo choice can cover an ordinary tool call.
+            # Never select a persistent rule or answer a user question here.
+            ordinary=(fields.get("kind") in ("execute","read","edit","search","fetch","move","delete")
+                      or (not fields.get("kind") and fields["title"] in ("Bash","run_command")))
+            if self.engine=="agy" and getattr(self,"explicit_turbo",False) and ordinary:
                 allowed=True
                 choice=options["allow_once"]
-            elif isinstance(decision,str) and decision in rules:
-                option=rules[decision]
-                allowed=option["kind"]=="allow_always"
-                choice=option["optionId"]
+            else:
+                if self.engine=="deepseek" and not fields.get("rawInput"):
+                    raise ConnectionError("缺少本次操作的具体参数，无法确认")
+                offered=[dict(ref=ref,kind=o["kind"],name=o["name"]) for ref,o in rules.items()]
+                asked=True
+                progress.append(self.db, self.jid, source=self.engine, kind="permission",
+                                name="原生权限请求", status="waiting", text="等待在 Poly Hub 中确认原生操作")
+                decision=live_input.ask(self.db,self.jid,self.label+" 请求执行一次操作",
+                    json.dumps(fields,ensure_ascii=False,indent=2),scope="once",rules=offered)
+                if decision is True:
+                    allowed=True
+                    choice=options["allow_once"]
+                elif isinstance(decision,str) and decision in rules:
+                    option=rules[decision]
+                    allowed=option["kind"]=="allow_always"
+                    choice=option["optionId"]
         if not allowed and not self.denied:
             self.denied=True
             if self.engine=="agy":
@@ -320,6 +333,38 @@ class Session:
                 raise control.Unconfirmed(self.label+" 未返回停止回执，请核对原会话") from exc
             raise
 
+    @staticmethod
+    def _public_content(value):
+        """Extract displayable tool output without copying raw input or secrets."""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            parts=[]
+            for item in value:
+                if isinstance(item, dict):
+                    if item.get("type") == "text" and item.get("text"):
+                        parts.append(str(item["text"]))
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "\n".join(parts)
+        if isinstance(value, dict) and value.get("text"):
+            return str(value.get("text"))
+        return ""
+
+    def publish_update(self, data, kind):
+        """Write public ACP progress and omit thought chunks and rawInput."""
+        if not isinstance(data, dict):
+            return
+        name=data.get("title") or data.get("name") or data.get("kind") or "工具调用"
+        status=str(data.get("status") or ("in_progress" if kind == "tool_call" else "completed"))
+        if kind == "tool_call":
+            progress.append(self.db, self.jid, source=self.engine, kind="tool_call",
+                            name=name, status=status)
+            return
+        output=self._public_content(data.get("content")) or self._public_content(data.get("result"))
+        progress.append(self.db, self.jid, source=self.engine, kind="tool_result",
+                        name=name, status=status, output=output)
+
     def follow(self,prompt):
         self.active_calls={}
         active=self.prompt(prompt)
@@ -351,18 +396,27 @@ class Session:
                 if kind in ("tool_call","tool_call_update"):
                     key=data.get("toolCallId")
                     if kind=="tool_call":output.clear()
+                    merged={**self.active_calls.get(key,{}),**data} if key else data
+                    if kind=="tool_call":
+                        self.publish_update(merged, "tool_call")
+                    elif data.get("status") in ("completed","failed","cancelled"):
+                        self.publish_update(merged, "tool_result")
                     if key:
                         if self.engine=="agy" and data.get("status")=="completed":
                             self.completed.add(key)
                         if data.get("status") in ("completed","failed","cancelled"):self.active_calls.pop(key,None)
-                        else:self.active_calls[key]={**self.active_calls.get(key,{}),**data}
+                        else:self.active_calls[key]=merged
                     if key and data.get("status")=="in_progress":
                         self.tools.add(key)
                     elif key and data.get("status") in ("pending","completed","failed","cancelled"):
                         self.tools.discard(key)
                         if not self.tools:self.close_channel()
                 elif kind=="agent_message_chunk" and (data.get("content") or {}).get("type")=="text":
-                    output.append(data["content"].get("text",""))
+                    text=data["content"].get("text","")
+                    output.append(text)
+                    if text:
+                        progress.append(self.db, self.jid, source=self.engine, kind="status",
+                                        name=self.label, status="in_progress", text=text)
             elif not method and ident==active:
                 result=msg.get("result") or {}
                 # During an Antigravity handoff two prompt IDs may still be
@@ -376,6 +430,8 @@ class Session:
                     raise control.Interrupted(self.label+" 已停止本轮")
                 if "error" not in msg and result.get("stopReason")=="end_turn" and not pending:
                     self.terminal=True
+                    progress.append(self.db, self.jid, source=self.engine, kind="status",
+                                    name=self.label, status="completed", text="本轮已完成")
                     if stopped_prompt:raise control.Interrupted(self.label+" 已停止本轮")
                 if self.denied:
                     raise ConnectionError(getattr(self,"denial_reason","") or "已拒绝原生操作，请核对已完成部分")
@@ -410,7 +466,8 @@ def execute(db,job,cmd,sid,prompt,model,effort,dirs,*,turbo=False):
         return None
     session=None
     try:
-        session=Session(db,job["id"],cmd,cwd,dirs,turbo=turbo)
+        session=Session(db,job["id"],cmd,cwd,dirs,turbo=turbo,
+                        explicit_turbo=dict(job).get("permission_mode")=="turbo")
         session.attach(cwd,sid,model,effort)
         answer=session.run(prompt)
         return "",0,(True,session.sid,answer,"")

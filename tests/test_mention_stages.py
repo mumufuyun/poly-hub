@@ -189,7 +189,7 @@ class PlanConfirmationFlow(TestCase):
         f.setUp()
         self.addCleanup(f.doCleanups)
 
-    def run_with_live_answers(self, prompt, invited, plans, answers):
+    def run_with_live_answers(self, prompt, invited, plans, answers, on_pending=None):
         f = self.f
         f.steps = plans[0]
         queue = list(plans)
@@ -217,11 +217,29 @@ class PlanConfirmationFlow(TestCase):
                 for card in live_input.pending(f.db):
                     if card["id"] == lead and card["token"] not in {c["token"] for c in cards}:
                         cards.append(card)
+                        if on_pending:on_pending(mentions.progress(f.db, lead))
                         choice, text = pending_answers.pop(0)
                         live_input.answer(f.db, dict(job=card["id"], token=card["token"], choice=choice, text=text))
                 time.sleep(0.05)
             rc = fut.result(timeout=10)
         return lead, rc, cards
+
+    def test_plan_confirmation_is_a_distinct_phase_before_dispatch(self):
+        plan = [
+            dict(id=1, seat=1, task="查看架构设计", after=[], access="read"),
+            dict(id=2, seat=2, task="查看前端交互", after=[], access="read"),
+        ]
+        phases=[]
+        lead, rc, cards = self.run_with_live_answers(
+            "@Codex @Antigravity 评审架构和前端",
+            ["codex", "agy"],
+            [plan],
+            [("yes", mentions.PLAN_CONFIRM)],
+            on_pending=lambda data: phases.append(data["phase"]),
+        )
+        self.assertEqual(phases, ["confirm"])
+        self.assertEqual(rc, 0, mentions.progress(self.f.db, lead))
+        self.assertEqual(len(cards), 1)
 
     def test_plan_confirm_then_execute(self):
         plan = [

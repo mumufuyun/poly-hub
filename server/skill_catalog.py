@@ -10,6 +10,8 @@ import stat
 from hub_store import ar
 
 PREFIX = {"codex": "$", "agy": "/", "kimi": "/skill:", "deepseek": "/"}
+# Compatibility export for callers that patch the Codex skill root in tests or plugins.
+CODEX_HOME = ar.CODEX_HOME
 NAME = re.compile(r"[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9_.\u3400-\u9fff-]{0,95}")
 # Never advertise ambiguous host controls as invocable skills.
 RESERVED = {"help", "clear", "exit", "quit", "new", "resume", "compact", "reset",

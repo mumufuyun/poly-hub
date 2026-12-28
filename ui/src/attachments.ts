@@ -32,6 +32,7 @@ function fileName(path:string){
 function uriPath(value:string){
   const first=value.split(/\r?\n/).map(s=>s.trim()).find(s=>s&&!s.startsWith("#"));
   if(!first)return "";
+  if(first.startsWith("/")&&!first.startsWith("//"))return first;
   try{
     const uri=new URL(first);
     if(uri.protocol!=="file:")return "";
@@ -59,7 +60,7 @@ function readData(file:File){
 }
 function isFileDrag(event:DragEvent){
   const types=Array.from(event.dataTransfer?.types||[]);
-  return types.includes("Files")||types.includes("text/uri-list")||types.includes("application/x-moz-file");
+  return types.includes("Files")||types.includes("text/uri-list")||types.includes("application/x-moz-file")||types.includes("text/plain");
 }
 
 export class Attachments {
@@ -74,7 +75,7 @@ export class Attachments {
     const form=document.getElementById(formId) as HTMLFormElement|null;
     const button=document.getElementById(buttonId) as HTMLButtonElement|null;
     const input=document.getElementById(inputId) as HTMLInputElement|null;
-    const root=form?.querySelector<HTMLElement>(".composer");
+    const root=form?.matches(".composer") ? form : form?.querySelector<HTMLElement>(".composer");
     if(!form||!button||!input||!root)return;
     const chips=form.querySelector<HTMLElement>(".attachment-chips");
     if(!chips)return;
@@ -103,7 +104,7 @@ export class Attachments {
       if(!isFileDrag(event))return;
       event.preventDefault();root.classList.remove("drag-over");
       const files=Array.from(event.dataTransfer?.files||[]);
-      const uri=event.dataTransfer?.getData("text/uri-list")||"";
+      const uri=event.dataTransfer?.getData("text/uri-list")||event.dataTransfer?.getData("text/plain")||"";
       if(files.length)void this.addFiles(form,files);
       else {
         const path=uriPath(uri);

@@ -124,7 +124,7 @@ def validate(engine, directory, model, effort):
     if not model and not effort:
         return
     if engine=="deepseek" or engine=="kimi" and effort:
-        raise ValueError("本次命令行没有对应模型或推理强度选项，请使用原生默认")
+        raise ValueError("当前助手不支持在此处覆盖模型或推理强度，请使用 Poly Hub 默认设置")
     if not re.fullmatch(r"[\w./:@+~-]{1,200}",model or "") or model.startswith("-"):
         raise ValueError("模型标识无效")
     if effort and effort not in LEVELS:raise ValueError("推理强度标识无效")
@@ -140,7 +140,7 @@ def validate(engine, directory, model, effort):
     if engine=="agy" and matches(catalog(engine,directory,True)["models"]):return
     # CLI remains authoritative for configured models not in a cached picker.
     if engine=="codex" and not effort:return
-    raise ValueError("未在本机模型列表核对到此组合，请刷新或沿用原生默认。")
+    raise ValueError("当前助手未确认到这组模型和推理强度，请刷新后使用 Poly Hub 默认设置。")
 
 
 def folders(values, *, check=True):

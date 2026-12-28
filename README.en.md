@@ -8,6 +8,9 @@ Keep local **Codex, Antigravity, Kimi Code and DeepSeek Harness** sessions toget
 
 ## 2.12.0 on main
 
+- **Assistant settings.** Save a model, reasoning effort and permission mode per assistant. A permission override in the composer applies to one send. Fresh installations start with interactive choices. Turbo, Auto and Full Access are opt-in. Device access and persistent rule changes still require confirmation.
+- **Live progress.** Expand a turn to see public events in the main conversation. A timer shows how long you have waited for events. Private reasoning and raw tool arguments stay out of the progress view.
+- **Attachments and folders.** The standalone macOS file picker works again. Selecting Antigravity Turbo checks the workspace and each additional folder before dispatch.
 - **Natural-language `@` orchestration redesign & plan confirmation loop.** Removed brittle keyword regex heuristics, rigid phase state-machine blocks, and magic receipt checks from natural-language `@` plans, keeping only structural and safety invariants (valid JSON, acyclic DAG, no uninvited assistants). The lead assistant autonomously plans parallelism, ordering and roles. Multi-assistant or multi-step plans display an interactive confirmation card before dispatch where you can confirm, type revision feedback to replan, or cancel; single-assistant single-step requests run directly.
 - **Empty-schema native MCP confirmation fix.** Native MCP elicitations with `properties: {}` now render as a standard confirmation dialog and reply with `{}` instead of falling back to a raw JSON input box.
 - **Reliability and state safeguards.** Project references are validated consistently, ordinary dispatches, workflows and Poly rooms carry idempotency keys, uncertain launches remain durable for inspection, workflows cannot occupy sessions waiting for user input, internal collaboration steps stay out of user records, and cancellation is distinct from infrastructure failure.

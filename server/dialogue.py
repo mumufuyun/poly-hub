@@ -143,7 +143,7 @@ def prepare(db,scope,prompt,history):
         user="根据这次补充继续当前步骤，保留已完成结果，不重复已执行的操作。"
         if history[-1]["sid"] and history[0]["post_model"]:prompt=user
         if history[-1]["kind"]=="confirm":
-            prompt=user+"用户仅确认以下范围内的单次操作，仍须遵守原生权限。操作成功或结果不确定时不得重试。\n"+history[-1]["answer"]
+            prompt=user+"用户仅确认以下范围内的单次操作，仍须遵守当前权限设置。操作成功或结果不确定时不得重试。\n"+history[-1]["answer"]
     # The materials index remains available to the picker. Do not replay it
     # on every turn, since shared turns already carry their own references.
     if history and history[-1]["kind"]!="confirm":

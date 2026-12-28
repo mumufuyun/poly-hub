@@ -274,7 +274,7 @@ def deliver(db, job, exe, prompt, model, effort, extra, *, inline=False):
             state = {}
             if reason and inline:
                 import live_input
-                if not live_input.ask(db,jid,"沿用持有会话的 Codex 客户端配置？",reason):
+                if not live_input.ask(db,jid,"继续使用当前 Codex 会话设置？",reason):
                     raise NativeError("已取消，本次未发送。")
             elif reason:
                 state = dict(phase="confirm",token=uuid.uuid4().hex+uuid.uuid4().hex,reason=reason)

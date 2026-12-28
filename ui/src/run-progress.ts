@@ -66,6 +66,10 @@ export class RunProgress {
     const candidates=[...stream.querySelectorAll<HTMLButtonElement>(".run-toggle")].flatMap(button=>{
       const e=events.find(item=>item.job===button.dataset.id);
       if(!e||e.coordination||e.stop_state==="stopping"||e.stop_state==="unconfirmed"||e.status!=="running"||e.native_delivery&&e.native_delivery.phase!=="active")return [];
+      // Poly Hub now receives a job-scoped public event stream. Let the room
+      // refresh own that summary and expanded timeline instead of replacing
+      // it with the older one-line native fallback below.
+      if (e.live_execution || button.closest(".run-shell")?.querySelector(".live-execution")) return [];
       const job=jobs.find(j=>j.id===e.job&&j.engine===e.engine&&j.status==="running");
       const sid=job?.resolved_session_id||job?.session_id;
       if(!sid||!job||job.session_id&&e.native_delivery?.phase!=="active")return [];
@@ -85,7 +89,8 @@ export class RunProgress {
       .then(update=>{
         if(lifetime.aborted||!button.isConnected||button.dataset.id!==e.job)return;
         const text=button.querySelector<HTMLElement>(".run-caption")!;
-        const expanded=button.closest(".run-shell")!.querySelector<HTMLElement>(".run-update")!;
+        const expanded=button.closest(".run-shell")!.querySelector<HTMLElement>(".run-update");
+        if(!expanded)return;
         const label=update||"执行中";
         if(text.textContent!==label)text.textContent=label;
         expanded.hidden=!update||text.scrollWidth<=text.clientWidth;

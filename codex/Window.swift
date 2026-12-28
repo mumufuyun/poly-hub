@@ -12,7 +12,7 @@ final class Link {
     }
 }
 
-final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
+final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
     typealias Reply=(Any?,String?)->Void
     var win: NSWindow!
     var view: WKWebView!
@@ -72,6 +72,11 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         conf.userContentController.addScriptMessageHandler(self, contentWorld:.page, name:"hub")
         view=WKWebView(frame:.zero,configuration:conf)
         view.navigationDelegate=self
+        // WKWebView does not present an NSOpenPanel for <input type="file">
+        // unless its UI delegate implements the open-panel callback. Without
+        // this, the attachment button appears to do nothing in the standalone
+        // macOS window even though it works in the browser preview.
+        view.uiDelegate=self
         win=NSWindow(contentRect:NSRect(x:0,y:0,width:1180,height:790),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         win.title="Poly Hub"
         win.minSize=NSSize(width:380,height:520)
@@ -250,6 +255,19 @@ final class Window: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithR
         let url=action.request.url?.absoluteString
         let embedded=action.targetFrame?.isMainFrame == false && url=="about:srcdoc"
         decisionHandler((url=="about:blank" || embedded) && action.navigationType == .other ? .allow : .cancel)
+    }
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.canChooseFiles = true
+        panel.resolvesAliases = true
+        panel.beginSheetModal(for: win) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{return true}
     func applicationWillTerminate(_ n:Notification){

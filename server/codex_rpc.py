@@ -11,6 +11,7 @@ import uuid
 
 import codex_native as queue
 import execution_control as control
+import execution_events as progress
 import steer
 from live_input import ask, check_stop
 from codex_native import NativeError
@@ -131,6 +132,7 @@ class Session:
         self.terminal=False
         self.sent=False
         self.denied=False
+        self.full_access=False
         self.items={}
         self.reader=threading.Thread(target=self.receive,daemon=True)
         self.reader.start()
@@ -212,6 +214,9 @@ class Session:
             not (out_of_band and not p.get("turnId"))):
             raise NativeError("授权请求与本轮不符")
         if self.denied:raise NativeError("已拒绝，本轮不再请求权限")
+        if method.endswith("/requestApproval") or method in ("item/tool/requestUserInput","mcpServer/elicitation/request"):
+            progress.append(self.db, self.jid, source="codex", kind="permission",
+                            name="原生权限请求", status="waiting", text="等待在 Poly Hub 中确认原生操作")
         if method=="item/tool/requestUserInput":
             answers={}
             for q in p["questions"]:
@@ -308,6 +313,14 @@ class Session:
             fields["proposedDecision"]=approval_decision
         title={"once":"Codex 请求执行一次操作","turn":"Codex 请求本轮权限",
                "session":"Codex 请求在当前会话内授权","policy":"Codex 请求修改授权规则"}[scope]
+        if getattr(self,"full_access",False) and method in known and scope in ("once","turn"):
+            # Full access has already supplied the native approval policy.
+            # Some app-server versions still emit a legacy approval request.
+            # Accept it using the protocol decision and keep user-input and
+            # MCP verification interactive.
+            if "permissions/" in method:
+                return {"permissions":p["permissions"],"scope":"turn"}
+            return {"decision":approval_decision}
         ok=ask(self.db,self.jid,title,json.dumps(fields,ensure_ascii=False,indent=2),scope=scope)
         if not ok:self.denied=True
         if "permissions/" in method:return {"permissions":p["permissions"] if ok else {},"scope":"turn"}
@@ -334,6 +347,50 @@ class Session:
             return self.follow(channel)
         finally:
             channel.close()
+
+    def publish_item(self, item, started):
+        """Persist only public Codex item progress for the Poly timeline.
+
+        Raw command arguments and reasoning items are intentionally omitted.
+        Tool outputs, file paths and public agent messages are safe summaries
+        already emitted by the app-server protocol.
+        """
+        if not isinstance(item, dict):
+            return
+        typ=str(item.get("type") or "")
+        status=str(item.get("status") or ("in_progress" if started else "completed"))
+        if typ == "reasoning":
+            return
+        if typ == "commandExecution":
+            output=item.get("aggregatedOutput") or item.get("output") or ""
+            progress.append(self.db, self.jid, source="codex",
+                            kind="tool_call" if started else "tool_result",
+                            name="执行命令", status=status, output="" if started else output)
+            return
+        if typ == "fileChange":
+            changes=item.get("changes") or []
+            paths=[]
+            if isinstance(changes, list):
+                for change in changes:
+                    if not isinstance(change, dict):
+                        continue
+                    path=change.get("path") or change.get("filePath") or change.get("file")
+                    if path:
+                        paths.append(str(path))
+            progress.append(self.db, self.jid, source="codex",
+                            kind="file_change", name="文件变更", status=status,
+                            path="\n".join(paths[:80]))
+            return
+        if typ == "agentMessage":
+            text=item.get("text") or ""
+            if text:
+                progress.append(self.db, self.jid, source="codex", kind="status",
+                                name="Codex", status=status, text=text)
+            return
+        # Keep other public lifecycle items visible without copying payloads.
+        if typ and typ not in {"contextCompaction"}:
+            progress.append(self.db, self.jid, source="codex", kind="status",
+                            name=typ, status=status)
 
     def follow(self,channel):
         end=time.monotonic()+86400
@@ -373,11 +430,15 @@ class Session:
             if p.get("threadId")!=self.sid:continue
             if method in ("item/started","item/completed") and p.get("turnId")==self.turn:
                 item=p["item"]
+                self.publish_item(item, method=="item/started")
                 if item["type"]=="fileChange":self.items[item["id"]]=item
                 if method=="item/completed" and item["type"]=="agentMessage" and item.get("phase") in ("final_answer",None):
                     final=item.get("text","")
             if method=="turn/completed" and p["turn"]["id"]==self.turn:
                 self.terminal=True
+                progress.append(self.db, self.jid, source="codex", kind="status",
+                                name="Codex", status=str(p["turn"].get("status") or "completed"),
+                                text="本轮已完成" if p["turn"].get("status")=="completed" else "本轮已结束")
                 if p["turn"]["status"]=="interrupted":
                     raise control.Interrupted("Codex 已停止本轮")
                 if self.denied:raise NativeError("用户已拒绝原生操作，请核对已完成部分")
@@ -393,6 +454,10 @@ def execute(db,job,exe,sid,prompt,model,effort,dirs,interactive=True,network_req
     check_stop(db,jid)
     session=Session(exe,job["cwd"],db,jid)
     owner=False
+    # New threads do not have a prior native configuration. Keep this
+    # explicit so the full-access inheritance check below cannot reference an
+    # unbound local when `sid` is empty.
+    old=None
     try:
         try:
             session.rpc("initialize",clientInfo=dict(name="poly_hub",version=client_version()),capabilities=dict(experimentalApi=True))
@@ -444,15 +509,22 @@ def execute(db,job,exe,sid,prompt,model,effort,dirs,interactive=True,network_req
             if sid and delta and session.rpc("thread/queue/list",threadId=sid,limit=1)["data"]:
                 raise NativeError(queue.BUSY)
             if queue.read(db,jid) is None:raise NativeError("已取消，本次未发送")
+            # A native Codex thread already configured as dangerFullAccess is
+            # authoritative when Poly Hub is following the native setting.
+            # Suppress legacy approval cards for that session as well.
+            if not mode and old and old.get("policy",("",False))[0]=="dangerfullaccess" \
+                    and old.get("approval")=="never":
+                session.full_access=True
             if mode=="read":
                 session.policy_override=dict(approvalPolicy="never",sandboxPolicy=dict(type="readOnly",networkAccess=False))
             elif mode=="ask":
                 session.policy_override=dict(approvalPolicy="on-request",sandboxPolicy=dict(
                     type="workspaceWrite",writableRoots=[job["cwd"],*dirs],networkAccess=False))
             elif mode=="full":
-                detail="本轮将允许访问工作区外文件及网络，命令无需逐项确认。仅在信任本次指令时继续。\n"+job["cwd"]+"\n"+prompt
-                if not ask(db,jid,"允许本轮完全访问？",detail,scope="turn"):
-                    raise NativeError("已拒绝完全访问，未发送指令")
+                # Selecting full access in Poly Hub is already the user's
+                # authorization for this turn. Repeating a second approval
+                # card here made the native full-access mode unusable.
+                session.full_access=True
                 session.policy_override=dict(approvalPolicy="never",sandboxPolicy=dict(type="dangerFullAccess"))
             elif mode:raise NativeError("权限模式无效")
             return session.sid,session.run(prompt,model,effort)
@@ -466,6 +538,9 @@ def execute(db,job,exe,sid,prompt,model,effort,dirs,interactive=True,network_req
         session.close()
     # Only the typed pre-submission writer conflict can reach this path.
     check_stop(db,jid)
-    if mode:raise NativeError("Codex 原客户端持有会话，无法应用所选权限，未发送。请在原会话设置权限或另开会话。")
+    if mode and mode != "full":
+        raise NativeError("Codex 原客户端持有会话，无法应用所选权限，未发送。请在原会话设置权限或另开会话。")
+    # A full-access choice on a desktop-owned writer is queued to that native
+    # owner, which remains the authority for its session policy.
     previous=dict(job,session_id=sid)
     return sid,queue.deliver(db,previous,exe,prompt,model,effort,dirs,inline=interactive)

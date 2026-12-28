@@ -700,7 +700,8 @@ const replyFields={
 const mentionChoice={engine:engineId,model:z.string().max(180).optional(),reasoning_effort:z.string().max(50).optional()};
 privateAction("app_mention_preferences","Read or change per-agent defaults for mentions",z.object({
   action:z.enum(["get","save"]),revision:z.number().int().nonnegative().optional(),
-  agents:z.array(z.object(mentionChoice).strict()).max(4).optional()
+  agents:z.array(z.object(mentionChoice).strict()).max(4).optional(),
+  permissions:z.array(z.object({engine:engineId,permission_mode:z.string().max(30)}).strict()).max(4).optional()
 }).strict(),"mention-settings");
 privateAction("app_mention_retry","Retry one confirmed step and optionally its unstarted dependents",z.object({
   root:z.string().min(1).max(500),project_id:z.string().min(1),version:z.number().int().nonnegative(),

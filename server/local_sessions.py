@@ -403,13 +403,18 @@ def list_dsh_sessions(query: str = "", limit: int = 15) -> list[dict]:
     return collected[:limit]
 
 
+def list_codex_sessions(query: str = "", limit: int = 15, include_archived: bool = False) -> list[dict]:
+    """Public Codex index entry used by the bridge and compatibility callers."""
+    from bridge import codex_threads
+    rows = codex_threads(250, archived=include_archived)
+    return [r for r in rows if match_query(" ".join((r["title"], r["preview"], r["cwd"], r["id"])), query)][:limit]
+
+
 def list_sessions_for_engine(engine: str, query: str = "", limit: int = 15, include_extra: bool = False) -> list[dict]:
     if engine == "agy":
         return list_agy_sessions(query=query, limit=limit, include_sidecars=include_extra)
     if engine == "codex":
-        from bridge import codex_threads
-        return [r for r in codex_threads(250, archived=include_extra)
-                if match_query(" ".join((r["title"], r["preview"], r["cwd"], r["id"])), query)][:limit]
+        return list_codex_sessions(query=query, limit=limit, include_archived=include_extra)
     if engine == "kimi":
         return list_kimi_sessions(query=query, limit=limit, include_archived=include_extra)
     if engine == "deepseek":

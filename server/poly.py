@@ -8,6 +8,7 @@ from pathlib import Path
 import hub_store as hs
 import poly_context as context
 import transcript
+import execution_events as execution_progress
 from workflow import compact, session_links
 
 ACTIVE=("queued","running","waiting")
@@ -508,6 +509,8 @@ def detail(api,db,p):
         excluded={a[0] for a in db.execute("SELECT seq FROM poly_excluded WHERE root=?",(root,))}
         info["studio"]=studio.overview(db,root,r["project"])
         events=db.execute("""SELECT e.*,j.task_id,j.status AS live,j.stop_state,j.model,j.reasoning_effort,j.native_json,
+                     j.engine AS job_engine,j.session_id AS job_session_id,j.resolved_session_id AS job_resolved_session_id,
+                     j.started_at AS job_started_at,j.created_at AS job_created_at,
                      l.reply_to,l.anchor_seq,f.id AS fork_job_id, f.status AS fork_status
               FROM poly_events e LEFT JOIN jobs j ON e.job=j.id
               LEFT JOIN poly_reply_links l ON l.job=e.job
@@ -547,6 +550,32 @@ def detail(api,db,p):
                 if progress:
                     item["coordination"]=progress
                     item["coordinating"]=item["status"] in ACTIVE and coordinating(db,item["job"])
+                # The newest Poly event carries a public, job-scoped projection
+                # of native transport events. Older rows keep the compact
+                # control-plane record so a long conversation stays readable.
+                if not listing:
+                    live_trace=[]
+                    native_key=item.get("native") or ""
+                    if not native_key:
+                        live_engine=item.get("job_engine") or item.get("engine") or ""
+                        live_sid=item.get("job_resolved_session_id") or item.get("job_session_id") or ""
+                        native_key=f"{live_engine}:{live_sid}" if live_engine and live_sid else ""
+                    if (":" in native_key and native_key not in missing and native_key not in unavailable
+                            and not db.execute("SELECT 1 FROM execution_events WHERE job=? LIMIT 1",(item["job"],)).fetchone()):
+                        try:
+                            live_engine,live_sid=native_key.split(":",1)
+                            native_view=api.exact_session(live_engine,live_sid,db)
+                            if native_view:
+                                live_trace=transcript.trace_page(native_view)[0]
+                        except (OSError,ValueError,sqlite3.Error,TypeError,KeyError,getattr(hs.ar,"AgyIndexUnavailable",OSError)):
+                            live_trace=[]
+                    item["live_execution"]=execution_progress.snapshot(
+                        db, item["job"], engine=item.get("job_engine") or item.get("engine") or "",
+                        status=item.get("status") or "",
+                        started_at=item.get("job_started_at") or item.get("job_created_at") or "",
+                        trace=live_trace)
+            for key in ("job_engine","job_session_id","job_resolved_session_id","job_started_at","job_created_at"):
+                item.pop(key,None)
             listing.append(item)
         context.add_reply_previews(db,root,listing)
         # Keep workflow navigation on the shared timeline. Only pass stage

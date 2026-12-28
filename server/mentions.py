@@ -18,6 +18,13 @@ NAMES={"codex":"codex","antigravity":"agy","agy":"agy","kimi":"kimi","kimi code"
 PLAN_CONFIRM="确认执行该方案"
 PLAN_AFFIRMATIVES={PLAN_CONFIRM,"确认","确认执行","同意","可以","行","好的","开始","开始执行","ok","yes","y"}
 ENGINE_LABELS={"codex":"Codex","agy":"Antigravity","kimi":"Kimi","deepseek":"DeepSeek"}
+PERMISSION_OPTIONS={
+    "codex": ("ask", "full"),
+    "agy": ("interactive", "turbo"),
+    "kimi": ("manual", "full"),
+    "deepseek": ("interactive", "full"),
+}
+DEFAULT_PERMISSIONS={engine: modes[0] for engine, modes in PERMISSION_OPTIONS.items()}
 # This must agree with ui/src/mentions.ts, including unfinished code while typing.
 MARKS=re.compile(r'```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|``(?:[^`\n]|`(?!`))*(?:``|(?=\n|$))|`[^`\n]*(?:`|(?=\n|$))|(?:https?://|www\.)[^\s，。\u3000\u00a0]+|(?<![a-z0-9_./+%\\@＠-])[@＠](antigravity|agy|codex|kimi(?: code)?|deepseek(?: harness)?|dsh)(?![a-z0-9_@＠/-]|\.[a-z0-9])',re.I|re.ASCII)
 MAX=8
@@ -35,15 +42,33 @@ def pack(data):
     return json.dumps(data,ensure_ascii=False,separators=(',',':'))
 
 
-def prefs(db):
+def prefs(db, *, fill_defaults=True):
     row=db.execute("SELECT value FROM meta WHERE key=?",(KEY,)).fetchone()
-    return json.loads(row[0]) if row else {"revision":0,"agents":{}}
+    data=json.loads(row[0]) if row else {"revision":0,"agents":{}}
+    if not isinstance(data,dict):data={}
+    data.setdefault("revision",0)
+    data.setdefault("agents",{})
+    # Distinguish a user's explicit choices from the initial settings shown
+    # in the composer. Old clients with no choices keep their legacy policy.
+    raw=data.get("permissions")
+    permissions={k:v for k,v in raw.items() if v in PERMISSION_OPTIONS.get(k,())} if isinstance(raw,dict) else {}
+    data["permissions"]={**DEFAULT_PERMISSIONS,**permissions} if fill_defaults else permissions
+    return data
+
+
+def default_permission(db,engine):
+    return prefs(db,fill_defaults=False)["permissions"].get(engine,"")
+
+
+def validate_permission(engine,mode):
+    if mode not in PERMISSION_OPTIONS.get(engine,()):
+        raise ValueError("该助手无法应用所选默认权限")
 
 
 def configure(db,directory,p):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        data=prefs(db)
+        data=prefs(db,fill_defaults=False)
         if p.get("revision")!=data["revision"]:raise ValueError("另一端已更改默认模型，请重新打开设置")
         for item in p.get("agents") or []:
             engine=item["engine"]
@@ -53,8 +78,17 @@ def configure(db,directory,p):
             options.validate(engine,directory,model,effort)
             if model:data["agents"][engine]=dict(model=model,reasoning_effort=effort)
             else:data["agents"].pop(engine,None)
+        for item in p.get("permissions") or []:
+            engine=item["engine"]
+            if engine not in workflow.ENGINES:raise ValueError("未知助手")
+            mode=item.get("permission_mode","")
+            if mode in ("", "native"):
+                continue  # Legacy placeholder, never overwrite a saved choice.
+            validate_permission(engine,mode)
+            data["permissions"][engine]=mode
         data["revision"]+=1
         db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",(KEY,pack(data)))
+    data["permissions"]={**DEFAULT_PERMISSIONS,**data["permissions"]}
     return dict(ok=True,**data)
 
 
@@ -373,6 +407,11 @@ def progress(db,jid):
           job=job.get("id",""),sid=job.get("sid",""),error=agy_review.RUNTIME_ERROR if runtime else node.get("skip") or job.get("error","")[:300],
           output=workflow.compact(output,1500)))
     phase="planning" if not graph["steps"] else "working" if any(s["status"] in ("pending","queued","running") for s in stages) else "summary"
+    if phase=="planning" and lead["status"]=="running":
+        current=db.execute("SELECT native_json FROM jobs WHERE id=? AND status='running'",(jid,)).fetchone()
+        pending=json.loads(current[0] or "{}") if current else {}
+        if pending.get("phase")=="input" and pending.get("options")==[PLAN_CONFIRM]:
+            phase="confirm"
     if lead["status"]=="waiting":phase="waiting"
     return dict(run=run["id"],control=control,phase=phase if active else lead["status"],steps=stages,lead=jid,
                 summary_waiting=active and phase=="summary" and poly.coordinating(db,jid))

@@ -1,7 +1,7 @@
 """Resolve the desktop preset for an individual Antigravity launch.
 
-Never edit either set of native preferences. Only the native launch switch
-may skip prompts. A request that still reaches ACP always needs its own reply.
+Never edit either set of native preferences. An explicit Turbo choice and
+a workspace that follows desktop settings are distinct grants.
 """
 from __future__ import annotations
 
@@ -16,13 +16,21 @@ from urllib.parse import unquote, urlparse
 
 import live_input
 
-TURBO_VERSIONS = {"1.6.1", "1.6.2"}
+# Antigravity's CLI flag and ACP permission behavior were re-verified on 1.6.4.
+# Keep this explicit until a future release has gone through the same smoke
+# test. A newer unverified binary must not silently receive full access.
+TURBO_VERSIONS = {"1.6.1", "1.6.2", "1.6.4"}
 TURBO = "AGENT_PERMISSION_PRESET_TURBO"
 SWITCH = "--dangerously-skip-permissions"
 FOLLOW = "跟随桌面极速"
 CLI = "使用命令行权限"
 CONFLICT = "命令行有独立的审批或沙箱规则"
 PROJECT = "项目有独立的权限限制"
+# A legacy workspace choice does not extend to additional directories.
+EXTRA_DIRS = "附加目录需按命令行权限处理"
+# A project entry with no registered workspace is incomplete metadata. It is
+# not evidence that the Harness native permission was downgraded.
+PROJECT_UNMAPPED = "Antigravity 项目映射不完整"
 UNKNOWN = "无法核实 Antigravity 权限"
 OFF = "桌面端未启用极速"
 
@@ -131,7 +139,7 @@ class Native:
         except (AttributeError, KeyError, ValueError, TypeError, OSError, RuntimeError):
             self.reason = UNKNOWN
 
-    def check(self, cwd, project=""):
+    def check(self, cwd, project="", extra_dirs=()):
         if self.reason:
             return self.reason
         if not cwd or not Path(cwd).is_absolute():
@@ -141,7 +149,11 @@ class Native:
             return PROJECT
         if project:
             locations, blocked = self.projects.get(project, ([], True))
-            if blocked or not locations or set(locations) != {path}:
+            if blocked:
+                return PROJECT
+            if not locations:
+                return PROJECT_UNMAPPED
+            if path not in locations or not set(locations) <= {path, *extra_dirs}:
                 return PROJECT
         return ""
 
@@ -212,30 +224,53 @@ def ordinary(*, access, role, step, protected, workspace, agy_mode):
             access not in ("read", "context") and step in ("", "execute"))
 
 
-def conflict(cmd, cwd, sid, extra_dirs, native, ar):
+def conflict(cmd, cwd, sid, extra_dirs, native, ar, *, explicit=False):
     if native.reason:
         return native.reason
-    if extra_dirs:
-        return "附加目录需按命令行权限处理"
+    # Only inspect options after the positional prompt. Check the exact
+    # directories used by both transports, including any resumed workspace.
     args = cmd[3:]
-    if any(k in args for k in ("--sandbox", "--mode", "--json-schema")):
+    if any(str(k).split("=",1)[0] in ("--sandbox","--mode","--json-schema") for k in args):
         return "隔离或规划任务保留原权限"
-    project = args[args.index("--project")+1] if "--project" in args else ""
-    if sid:
-        try:
-            target = next(x for x in ar.find_session_by_ref(sid,"agy") if x["id"] == sid)
+    try:
+        if any(k.startswith(("--project=", "--conversation=", "--add-dir=")) for k in args):
+            return UNKNOWN
+        if args.count("--project") > 1 or args.count("--conversation") > 1:
+            return UNKNOWN
+        project = args[args.index("--project")+1] if "--project" in args else ""
+        conversation = args[args.index("--conversation")+1] if "--conversation" in args else ""
+        if ("--project" in args and not project) or conversation != sid:
+            return UNKNOWN
+        additions = [args[i+1] for i,k in enumerate(args) if k == "--add-dir"]
+        if additions != list(extra_dirs):
+            return EXTRA_DIRS
+        for directory in (cwd, *extra_dirs):
+            reason = native.check(directory)
+            if reason or not Path(directory).is_dir():
+                return reason or UNKNOWN
+        primary = Path(cwd).resolve()
+        extra = {Path(d).resolve() for d in extra_dirs}
+        if sid:
+            target, = (x for x in ar.find_session_by_ref(sid,"agy") if x["id"] == sid)
             roots = {Path(p).resolve() for p in target.get("workspace","").split(", ") if p}
-            if target.get("store") != "agy-cli" or roots != {Path(cwd).resolve()}:
-                return "续接会话的工作目录与本次授权不一致"
+            if (target.get("store") != "agy-cli" or target.get("busy") or
+                    primary not in roots or not roots <= {primary, *extra}):
+                return "续接会话的工作目录或状态与本次授权不一致"
             declared = target.get("project_id","")
             if declared and declared != "default-cli-project":
+                if project and project != declared:
+                    return PROJECT
                 project = declared
-        except (OSError, StopIteration, KeyError, TypeError, RuntimeError, ValueError):
-            return "无法核实原生会话所属的项目"
-    conflict = native.check(cwd, project)
-    if conflict:
-        return conflict
-    return ""
+        reason = native.check(cwd, project, extra)
+        # Missing metadata on a known, unrestricted project is the only
+        # exception. A different, missing or restricted project still fails.
+        if reason and not (explicit and reason == PROJECT_UNMAPPED):
+            return reason
+        if extra_dirs and not explicit:
+            return EXTRA_DIRS
+        return ""
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, RuntimeError, ValueError):
+        return UNKNOWN
 
 
 def _workspace_choice(db, jid, cwd, identity):
@@ -288,7 +323,10 @@ def resolve(db, job, cmd, cwd, sid, extra_dirs, ar, eligible, log):
     current = preference(db, cwd)
     if current == "cli" and not mode:
         return False
-    reason = conflict(cmd, cwd, sid, extra_dirs, native, ar)
+    explicit = mode == "turbo"
+    paths = tuple(extra_dirs)
+    identities = tuple(key(d) for d in paths)
+    reason = conflict(cmd, cwd, sid, paths, native, ar, explicit=explicit)
     if not reason and not supported(cmd[0]):
         reason = "当前 Antigravity 版本未验证极速权限"
     if reason:
@@ -305,11 +343,7 @@ def resolve(db, job, cmd, cwd, sid, extra_dirs, ar, eligible, log):
             raise ValueError(reason + "，命令行可能自动批准操作，未发送。请核对命令行设置。")
         log(reason + "，使用命令行权限")
         return False
-    if mode == "turbo":
-        if not live_input.ask(db, job["id"], "仅本轮使用 Antigravity 极速？",
-                f"{cwd}\n允许直接执行命令、联网和修改工作区内外的文件。本轮结束后恢复工作区设置。", scope="turn"):
-            raise ValueError("已拒绝本轮极速，未发送")
-    else:
+    if not explicit:
         if mode == "workspace" or not current:
             current = _choose_once(db, job["id"], cwd, identity, mode == "workspace")
         if current != "follow":
@@ -319,9 +353,11 @@ def resolve(db, job, cmd, cwd, sid, extra_dirs, ar, eligible, log):
 
     def recheck(actual_cmd, actual_sid):
         live_input.check_stop(db, job["id"])
-        if key(cwd) != identity or (mode != "turbo" and preference(db, cwd) != "follow"):
+        if (key(cwd) != identity or tuple(extra_dirs) != paths or
+                tuple(key(d) for d in paths) != identities or
+                (not explicit and preference(db, cwd) != "follow")):
             raise ValueError("工作区或授权已变化，未发送")
-        reason = conflict(actual_cmd, cwd, actual_sid, extra_dirs, Native(), ar)
+        reason = conflict(actual_cmd, cwd, actual_sid, paths, Native(), ar, explicit=explicit)
         if not reason and not supported(actual_cmd[0]):
             reason = "当前 Antigravity 版本未验证极速权限"
         if reason:

@@ -216,10 +216,14 @@ class PlainInteractions(TestCase):
         self.assertNotIn("result",replies[0])
         self.assertIn("本轮不符",replies[0]["error"]["message"])
 
-    def test_reject_full_before_start(self):
-        _,job,cards,_=self.exchange([],[("no","")],mode="full",submitted=False)
-        self.assertIn("已拒绝完全访问",job["error"])
-        self.assertEqual(cards[0]["scope"],"turn")
+    def test_full_access_cannot_preapprove_permanent_change(self):
+        amendment = {"applyNetworkPolicyAmendment":{"host":"fixture.invalid","action":"allow"}}
+        request = self.request(1,"item/commandExecution/requestApproval",command="pwd",
+                               availableDecisions=[amendment,"decline"])
+        rc,job,cards,replies=self.exchange([request],[("no","")],mode="full")
+        self.assertEqual((rc,job["status"]),(1,"failed"))
+        self.assertEqual(cards[0]["scope"],"policy")
+        self.assertEqual(replies[0]["result"],{"decision":"decline"})
 
     def test_selected_policy_must_not_fall_back_to_owner_queue(self):
         _,job,_,_=self.exchange([],[],owner=True,mode="read",submitted=False)
@@ -242,11 +246,12 @@ class PlainInteractions(TestCase):
         self.assertEqual(turn["sandboxPolicy"]["type"],"workspaceWrite")
         self.assertEqual(turn["approvalPolicy"],"on-request")
 
-    def test_fixture_full_access_requires_distinct_decision(self):
-        rc,_,cards,_=self.exchange([],[("yes","")],mode="full")
+    def test_selected_full_access_handles_turn_without_second_decision(self):
+        request = self.request(1,"item/commandExecution/requestApproval",command="pwd")
+        rc,_,cards,replies=self.exchange([request],[],mode="full")
         self.assertEqual(rc,0)
-        self.assertEqual(cards[0]["scope"],"turn")
-        self.assertIn("完全访问",cards[0]["question"])
+        self.assertEqual(cards,[])
+        self.assertEqual(replies[0]["result"],{"decision":"accept"})
         msgs=map(json.loads,(self.root/"received.jsonl").read_text().splitlines())
         turn,=[m["params"] for m in msgs if m.get("method")=="turn/start"]
         self.assertEqual(turn["sandboxPolicy"]["type"],"dangerFullAccess")

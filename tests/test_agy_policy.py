@@ -120,6 +120,17 @@ class Policy(TestCase):
         self.assertFalse(policy.Native().check(self.root,"sample"))
         self.assertTrue(policy.Native().check(self.root,"missing"))
 
+    def test_unmapped_project_does_not_imply_permission_restriction(self):
+        self.project(self.root)
+        # Remove the resource declaration while keeping the native project
+        # entry. Poly Hub must distinguish incomplete mapping from a project
+        # that explicitly carries restrictive permission metadata.
+        (self.projects/"sample.json").write_text(json.dumps({"id":"sample"}))
+        native=policy.Native()
+        self.assertEqual(native.check(self.root,"sample"),policy.PROJECT_UNMAPPED)
+        cmd=[str(self.exe),"-p","test","--output-format","json","--project","sample"]
+        self.assertEqual(policy.conflict(cmd,self.root,"",[],native,worker.ar),policy.PROJECT_UNMAPPED)
+
     def test_folders_are_not_prompts(self):
         policy.remember(self.db,self.root,"follow")
         self.assertEqual(policy.preference(self.db,self.base),"")
@@ -130,6 +141,105 @@ class Policy(TestCase):
         self.assertEqual(policy.preference(self.db,self.root),"")
         self.assertTrue(policy.conflict([str(self.exe),"-p","test"],self.root,"",["/tmp"],policy.Native(),worker.ar))
 
+    def test_turbo_allows_explicit_additional_directories(self):
+        extra=self.base/"reference"
+        extra.mkdir()
+        job={"id":"turbo-extra","permission_mode":"turbo"}
+        cmd=[str(self.exe),"-p","test","--output-format","json","--add-dir",str(extra)]
+        check=policy.resolve(self.db,job,cmd,self.root,"",[str(extra)],worker.ar,True,lambda _:None)
+        check(cmd,"")
+
+    def test_turbo_checks_every_directory_project_and_session(self):
+        extra=[self.base/"reference",self.base/"another"]
+        for path in extra:path.mkdir()
+        dirs=list(map(str,extra))
+        cmd=[str(self.exe),"-p","test","--add-dir",dirs[0],"--add-dir",dirs[1]]
+        def conflict(*args,sid=""):
+            return policy.conflict(cmd+list(args),self.root,sid,dirs,policy.Native(),worker.ar,explicit=True)
+        for path in (self.root,*extra):
+            self.project(path,settings={"permissionPreset":"strict"})
+            self.assertEqual(conflict(),policy.PROJECT)
+        self.project(self.root,projectResources={})
+        self.assertFalse(conflict("--project","sample"))
+        self.assertTrue(conflict("--project","missing"))
+        self.assertTrue(conflict("--sandbox"))
+        self.assertTrue(conflict("--add-dir",str(self.base)))
+        self.project(self.base)
+        self.assertTrue(conflict("--project","sample"))
+        target=dict(id=SID,store="agy-cli",workspace=str(self.root))
+        with mock.patch.object(worker.ar,"find_session_by_ref",return_value=[target]):
+            def resume():return conflict("--conversation",SID,sid=SID)
+            self.assertFalse(resume())
+            target["workspace"]+=", "+str(self.base)
+            self.assertTrue(resume())
+            target.update(workspace=str(self.root),project_id="sample")
+            self.assertTrue(resume())
+            target.update(project_id="",busy=True)
+            self.assertTrue(resume())
+
+    def test_turbo_rechecks_extra_directories_before_delivery(self):
+        extra=self.base/"reference"
+        extra.mkdir()
+        job={"id":"turbo-extra","permission_mode":"turbo"}
+        cmd=[str(self.exe),"-p","test","--add-dir",str(extra)]
+        check=policy.resolve(self.db,job,cmd,self.root,"",[str(extra)],worker.ar,True,lambda _:None)
+        self.project(extra,settings={"permissionPreset":"strict"})
+        with self.assertRaisesRegex(ValueError,policy.PROJECT):check(cmd,"")
+        (self.projects/"sample.json").unlink()
+        extra.rename(self.base/"previous")
+        extra.mkdir()
+        with self.assertRaisesRegex(ValueError,"授权已变化"):check(cmd,"")
+
+    def test_explicit_turbo_additions_and_once_approval_on_164(self):
+        self.cli_version("1.6.4")
+        self.exe.write_text(self.exe.read_text().replace('title="Synthetic operation"','title="Bash",kind="execute"'))
+        (self.root/"approval").touch()
+        extra=self.base/"reference"
+        extra.mkdir()
+        row=self.run_turn("turbo",sid=SID,extra_dirs=[str(extra)])
+        self.assertEqual(row["status"],"done",row["error"])
+        self.assertEqual(self.flags(),[["acp","--stdio","--add-dir",str(extra),policy.SWITCH]])
+        self.assertFalse(self.cards)
+        self.assertEqual(len((self.root/"received").read_text().splitlines()),1)
+
+    def test_saved_turbo_and_interactive_override(self):
+        self.cli_version("1.6.4")
+        self.exe.write_text(self.exe.read_text().replace('title="Synthetic operation"','title="Bash",kind="execute"'))
+        (self.root/"approval").touch()
+        worker.mentions.configure(self.db,self.store,dict(revision=0,
+            permissions=[dict(engine="agy",permission_mode="turbo")]))
+        row=self.run_turn()
+        self.assertEqual(row["status"],"done",row["error"])
+        self.assertFalse(self.cards)
+        self.assertEqual(self.flags(),[["acp","--stdio",policy.SWITCH]])
+        row=self.run_turn("interactive",sid=SID,answers=[True])
+        self.assertEqual(row["status"],"done",row["error"])
+        self.assertEqual(self.cards,["Antigravity 请求执行一次操作"])
+        self.assertEqual(self.flags()[-1],["acp","--stdio"])
+        self.assertEqual(worker.mentions.default_permission(self.db,"agy"),"turbo")
+
+    def test_turbo_does_not_answer_unknown_requests(self):
+        (self.root/"approval").touch()
+        row=self.run_turn("turbo",answers=[True])
+        self.assertEqual(row["status"],"done",row["error"])
+        self.assertEqual(self.cards,["Antigravity 请求执行一次操作"])
+
+    def test_turbo_never_grants_invalid_requests_or_persistent_rules(self):
+        session=object.__new__(worker.agy_acp.Session)
+        session.db,session.jid,session.sid=self.db,"fixture",SID
+        session.channel=None
+        session.write=mock.Mock()
+        session.turbo=session.explicit_turbo=True
+        options=[dict(kind="allow_once",optionId="ok"),dict(kind="reject_once",optionId="no"),
+                 dict(kind="allow_always",optionId="always",name="Remember this command")]
+        tool=dict(toolCallId="op",title="Bash",kind="execute")
+        params=dict(sessionId=SID,options=options,toolCall=tool)
+        for updates,denied,expected in [({},False,"ok"),({},True,"no"),({"sessionId":"other"},False,"no"),
+                (dict(toolCall=dict(tool,toolCallId=" ")),False,"no"),(dict(options=options[1:]),False,"no")]:
+            session.denied=denied
+            session.permission(dict(id=1,params={**params,**updates}))
+            self.assertEqual(session.write.call_args.kwargs["result"]["outcome"]["optionId"],expected)
+
     def test_protected_roles_and_scopes(self):
         values=dict(access="",role="",step="",protected=False,workspace="shared",agy_mode="execute")
         self.assertTrue(policy.ordinary(**values))
@@ -137,12 +247,12 @@ class Policy(TestCase):
                        protected=[True],workspace=["copy","empty"],agy_mode=["isolated","isolated_plan"]).items():
             for value in choices:self.assertFalse(policy.ordinary(**{**values,k:value}))
 
-    def dispatch(self,mode="",sid="",prompt="test"):
+    def dispatch(self,mode="",sid="",prompt="test",extra_dirs=()):
         with mock.patch.object(bridge,"launch",side_effect=lambda db,d,jid,cwd:dict(job=jid)):
             return bridge.cmd_dispatch(self.db,self.store,dict(engine="agy",session_id=sid,
-             project_id="unassigned",permission_mode=mode,prompt=prompt,cwd=str(self.root)))["job"]
+             project_id="unassigned",permission_mode=mode,prompt=prompt,cwd=str(self.root),extra_dirs=list(extra_dirs)))["job"]
 
-    def run_turn(self,mode="",sid="",answers=(),prompt="test",use_cli=False):
+    def run_turn(self,mode="",sid="",answers=(),prompt="test",use_cli=False,extra_dirs=()):
         target=dict(id=sid,store="agy-cli",workspace=str(self.root),project_id="default-cli-project")
         self.cards=[]
         self.answers=list(answers)
@@ -152,7 +262,7 @@ class Policy(TestCase):
         with mock.patch.object(worker.ar,"find_bin",return_value=str(self.exe)), \
              mock.patch.object(worker.ar,"find_session_by_ref",return_value=[target] if sid else []), \
              mock.patch.object(live_input,"ask",side_effect=answer):
-            jid=self.dispatch(mode,sid,prompt)
+            jid=self.dispatch(mode,sid,prompt,extra_dirs)
             if use_cli:
                 with mock.patch.object(worker.agy_acp,"compatible",return_value=False):
                     worker.run_job(self.store,jid)
@@ -187,8 +297,9 @@ class Policy(TestCase):
         self.assertNotIn(policy.SWITCH,self.flags()[-1])
 
     def test_explicit_once_and_interactive_override(self):
-        r=self.run_turn(mode="turbo",answers=[True])
+        r=self.run_turn(mode="turbo")
         self.assertEqual(r["status"],"done",r["error"])
+        self.assertFalse(self.cards)
         self.assertIn(policy.SWITCH,self.flags()[0])
         self.assertFalse(policy.preference(self.db,self.root))
         policy.remember(self.db,self.root,"follow")
@@ -200,9 +311,9 @@ class Policy(TestCase):
         self.assertNotIn(policy.SWITCH,self.flags()[-1])
 
     def test_no_consent_no_delivery(self):
-        r=self.run_turn("turbo")
+        r=self.run_turn()
         self.assertEqual(r["status"],"failed")
-        self.assertIn("拒绝",r["error"])
+        self.assertIn("未确认",r["error"])
         self.assertFalse(self.flags())
         self.cli.write_text('{"permissions":{"deny":["command(*)"]}}')
         r=self.run_turn("turbo",answers=[True])
@@ -335,6 +446,13 @@ class Policy(TestCase):
         self.assertEqual(self.flags(),[["acp","--stdio",policy.SWITCH]])
         self.assertEqual(self.cards,["Antigravity 请求执行一次操作"])
         self.assertEqual(len((self.root/"received").read_text().splitlines()),1)
+
+    def test_164_follow_uses_native_turbo(self):
+        self.cli_version("1.6.4")
+        policy.remember(self.db,self.root,"follow")
+        row=self.run_turn(sid=SID)
+        self.assertEqual(row["status"],"done",row["error"])
+        self.assertEqual(self.flags(),[["acp","--stdio",policy.SWITCH]])
 
     def test_new_patch_approvals_independent_of_turbo(self):
         self.cli_version("1.6.99")

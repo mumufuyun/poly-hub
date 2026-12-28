@@ -206,3 +206,24 @@ a.reference[aria-busy=true] { cursor:progress; opacity:.75; }
 :is(.prose,.doc) .literal, .source-code pre { white-space:pre-wrap; }
 :is(.prose,.doc) pre.literal, .source-code pre { font:.92em/1.65 var(--mono); padding:14px; background:var(--code-bg); border-radius:10px; }
 .prose .source-code pre { max-height:280px; overflow:auto; }
+
+/* UI-only reading alignment. Existing transcript content stays unchanged. */
+:root:not([data-theme="dark"]) .prose {
+  font-size: 15px;
+  line-height: 1.76;
+}
+
+:root:not([data-theme="dark"]) #transcript .progress > :is(.prose, .step-list) {
+  border-left-color: #ced9e7;
+  color: #53637a;
+}
+
+:root:not([data-theme="dark"]) .code-block {
+  border-color: #d8e2ec;
+  border-radius: 11px;
+  background: #f2f5f8;
+}
+
+:root:not([data-theme="dark"]) .table-wrap :is(th, td) {
+  border-bottom-color: #e1e8f0;
+}

@@ -393,6 +393,21 @@ def _initialize(conn):
             delivery_attempt INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS execution_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            job TEXT NOT NULL,
+            at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL DEFAULT '',
+            input TEXT NOT NULL DEFAULT '',
+            output TEXT NOT NULL DEFAULT '',
+            path TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS execution_events_job ON execution_events(job,seq);
+
         CREATE TABLE IF NOT EXISTS desktop_sessions (
             engine TEXT NOT NULL, sid TEXT NOT NULL, title TEXT NOT NULL, cwd TEXT NOT NULL,
             turns_json TEXT NOT NULL, origin TEXT NOT NULL, updated_at TEXT NOT NULL,

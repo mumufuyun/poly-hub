@@ -186,6 +186,8 @@ export type JobStatus=Pick<JobSummary,"stop_state"|"coordinating"|"id"|"project_
 export interface Dashboard {
   setup?:{revision:number; lead?:Engine};
   interaction_version?:number;
+  permission_defaults?:Partial<Record<Engine,string>>;
+  assistant_defaults?:Partial<Record<Engine,{model?:string;reasoning_effort?:string}>>;
   agy_access?:{reason:string;workspaces:Record<string,{reason?:string;choice?:"follow"|"cli"|""}>};
   turns_version?:number;
   harness_projects_version?: number;

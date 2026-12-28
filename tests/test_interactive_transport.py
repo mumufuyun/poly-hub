@@ -106,7 +106,9 @@ class Interactions(TestCase):
     self.assertTrue(rc[2][0],rc)
     self.assertEqual(wire[1]["params"]["additionalDirectories"],[str(self.root)])
  def test_deepseek_single_reject(self):
-    rc,cards,_=self.exchange("deepseek",D,[("no","")])
+    rc,cards,wire=self.exchange("deepseek",D,[("no","")])
+    resume,=[m for m in wire if m.get("method")=="session/resume"]
+    self.assertEqual(resume["params"]["sessionId"],D)
     self.assertFalse(rc[2][0],rc)
     self.assertIn("mock.csv",cards[0]["detail"])
     self.assertEqual(cards[0]["scope"],"once")
@@ -144,5 +146,5 @@ class Interactions(TestCase):
         ask.assert_not_called()
 
  def test_bad_permissions_never_enqueued(self):
-    for engine,mode in [("kimi","full"),("codex","typo"),("agy","read"),("deepseek","full")]:
+    for engine,mode in [("kimi","read"),("codex","typo"),("agy","read"),("deepseek","read")]:
         with self.assertRaises(ValueError):turns.check_args("app_dispatch",dict(engine=engine,permission_mode=mode,prompt="p",project_id="x"))

@@ -26,7 +26,7 @@ class Capabilities(TestCase):
                 cmd=self.command(engine,sid=sid)
                 self.assertFalse(set(cmd)&{"--sandbox","--mode","--agent-file","--disable-slash-commands",
                   "--approval-policy","--permission-mode","-m","--model","-c","--auto","-y"})
-        self.assertIn("--json",self.command("deepseek"))
+        self.assertEqual(["deepseek","--profile","acp"],self.command("deepseek"))
         self.assertEqual(["kimi","acp"],self.command("kimi"))
     def test_typed_stream(self):
         s=dispatch_events.DeepSeekStream("")
@@ -149,22 +149,23 @@ class Capabilities(TestCase):
             self.assertEqual(x.request('mcpServer/elicitation/request',params),
                              {'action':'accept','content':{'title':'季度报告'}})
 
-    def test_mcp_empty_schema_elicitation_uses_confirm_dialog(self):
+    def test_mcp_empty_schema_device_access_and_other_servers_still_prompt(self):
         x=object.__new__(codex_rpc.Session)
         x.sid='s';x.turn='t';x.db=self.db;x.jid='j';x.denied=False;x.items={}
         params=dict(threadId='s',turnId=None,serverName='cua_repl',mode='form',
                     message='Allow Computer Use to use "Google Chrome"?',
                     requestedSchema={'type':'object','properties':{}})
+        x.full_access=True
+        with mock.patch.object(live_input,"ask",return_value=False) as ask:
+            self.assertEqual(x.request('mcpServer/elicitation/request',params),{'action':'decline'})
+            ask.assert_called_once()
+        other=dict(params,serverName='feishu')
         with mock.patch.object(live_input,"ask",return_value=True) as ask:
-            self.assertEqual(x.request('mcpServer/elicitation/request',params),
+            self.assertEqual(x.request('mcpServer/elicitation/request',other),
                              {'action':'accept','content':{}})
             ask.assert_called_once()
             self.assertEqual(ask.call_args.kwargs.get('kind'),'confirm')
-            self.assertIn('cua_repl',ask.call_args.args[3])
-            self.assertNotIn('JSON Schema',ask.call_args.args[3])
-        with mock.patch.object(live_input,"ask",return_value=None):
-            self.assertEqual(x.request('mcpServer/elicitation/request',params),
-                             {'action':'decline'})
+            self.assertIn('feishu',ask.call_args.args[3])
         constrained=dict(params,requestedSchema={'type':'object','properties':{},'minProperties':1})
         with mock.patch.object(codex_rpc,"ask",return_value='{"ok":true}') as ask:
             self.assertEqual(x.request('mcpServer/elicitation/request',constrained),

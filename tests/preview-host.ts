@@ -173,7 +173,7 @@ const dashboard=()=>{
     },fetched_at:now,handoff:{handoff_md:"# 访谈记录\n\n优先优化文件夹选择。"}};
 };
 const rooms=new Map<string,any>();
-const preferences={revision:0,agents:{} as Record<string,any>};
+const preferences={revision:0,agents:{} as Record<string,any>,permissions:{} as Record<string,string>};
 function simulateMentions(a:any){
   if(!a.root){
     const id="demo-"+(++seq),root=a.engine+":"+id;
@@ -364,6 +364,7 @@ export class App {
         if(a.action==="save"){
           if(a.revision!==preferences.revision)throw Error("请重新打开设置");
           for(const {engine,...v} of a.agents)if(v.model)preferences.agents[engine]=v;else delete preferences.agents[engine];
+          for(const {engine,permission_mode} of a.permissions||[])preferences.permissions[engine]=permission_mode;
           preferences.revision++;
         }
         return result(structuredClone(preferences));
@@ -398,7 +399,7 @@ export class App {
           (!a.pinned_only || s.pinned) && matches([path(s.project_id),s.engine,s.title].join(" ")));
         const matched_projects = !a.pinned_only && words.length
           ? [...projects.map(p=>p.id),"unassigned"].filter(id=>matches(path(id))) : [];
-        return result({...dashboard(),...(welcomeDemo?{setup:simulated,engines:Object.fromEntries(Object.entries(w.demoStates||{codex:"signed",agy:"signed",kimi:"unknown",deepseek:"missing"}).map(([e,s])=>[e,{available:s!=="missing"}]))}:{}),interaction_version:1,pending_inputs:w.previewInputs||[],harness_projects_version:1,mention_routing:1,native_expanded:w.previewGroups||[],library_hidden:[...library.keys()],matched_projects,sessions:hits.slice(0,a.limit),
+        return result({...dashboard(),...(welcomeDemo?{setup:simulated,engines:Object.fromEntries(Object.entries(w.demoStates||{codex:"signed",agy:"signed",kimi:"unknown",deepseek:"missing"}).map(([e,s])=>[e,{available:s!=="missing"}]))}:{}),interaction_version:1,permission_defaults:structuredClone(preferences.permissions),assistant_defaults:structuredClone(preferences.agents),pending_inputs:w.previewInputs||[],harness_projects_version:1,mention_routing:1,native_expanded:w.previewGroups||[],library_hidden:[...library.keys()],matched_projects,sessions:hits.slice(0,a.limit),
           session_page:{matched:hits.length,max:1200,pinned:sessions.filter(s=>s.pinned&&!library.has(s.key)).length}});
       }
       case "app_get_session_detail": {

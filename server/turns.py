@@ -113,7 +113,7 @@ def check_args(method,args):
     eng=text(args.get("engine"),30)
     live_input.validate_mode(eng,args.get("permission_mode",""))
     if args.get("permission_mode") and method=="app_mention_send":
-        raise ValueError("协作步骤请使用各助手原生权限")
+        raise ValueError("协作步骤统一使用各助手默认权限")
     if eng not in ("agy","codex","deepseek","kimi"):raise ValueError("未知助手")
     text(args.get("project_id"),500)
     for k in ("model","reasoning_effort","cwd","return_job_id","session_id","target"):

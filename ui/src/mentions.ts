@@ -5,14 +5,15 @@ import {listen} from "./lifetime";
 import {html,icon,engineIcon,byId,markdown} from "./markup";
 import {engines,engineIds,shortNames,jobStates,type Engine,type Job} from "./model";
 import {configure,choiceChanged,modelControls,selection,type Choice,type Catalog} from "./controls";
+import {configuredAccess,policyChoices} from "./interactions";
 
 type Tool=<T>(name:string,args?:Record<string,unknown>)=>Promise<T>;
-type Prefs={revision:number;agents:Partial<Record<Engine,Choice>>};
+type Prefs={revision:number;agents:Partial<Record<Engine,Choice>>;permissions?:Partial<Record<Engine,string>>};
 type Step=Choice&{stage?:"task"|"verify"|"fix"|"retest";verdict?:"pass"|"issues"|"";skill?:PickedSkill;can_retry?:boolean;stop_state?:StopState;step:number;route?:"new"|"resume"|"";engine:Engine;job?:string;sid?:string;task:string;after:number[];
   access?:"read"|"context"|"edit"|"native";denied?:boolean;runtime?:boolean;reused?:boolean;retry?:number[];
   search?:{signature:string;folder:string;depth:number;pattern:string;ignore_case:boolean};
   status:Job["status"]|"skipped"|"pending"|"unneeded";output:string;error:string};
-export type Coordination=Group&{lead?:string;summary_waiting?:boolean;steps:Step[];phase:Job["status"]|"planning"|"working"|"summary"};
+export type Coordination=Group&{lead?:string;summary_waiting?:boolean;steps:Step[];phase:Job["status"]|"planning"|"confirm"|"working"|"summary"};
 const aliases:Record<string,Engine>={codex:"codex",agy:"agy",antigravity:"agy",kimi:"kimi","kimi code":"kimi",
   deepseek:"deepseek","deepseek harness":"deepseek",dsh:"deepseek"};
 const names={codex:"Codex",agy:"Antigravity",kimi:"Kimi",deepseek:"DeepSeek"};
@@ -81,11 +82,11 @@ export function coordination(c:Coordination){
   const count=(status:Step["status"])=>c.steps.filter(s=>s.status===status).length;
   const failed=count("failed"), skipped=count("skipped"), cancelled=count("cancelled");
   const blocked=c.steps.find(s=>s.denied&&s.retry?.length);
-  const label=groupLabel(c.control)||(c.phase==="waiting"?"等你处理":blocked?"第 "+blocked.step+(blocked.runtime?" 步未完成":" 步需要确认"):c.phase==="planning"?"正在分工":c.phase==="working"?"协作中":c.phase==="summary"?(c.summary_waiting?"等待汇总":"正在汇总"):
+  const label=groupLabel(c.control)||(c.phase==="confirm"?"等待确认方案":c.phase==="waiting"?"等你处理":blocked?"第 "+blocked.step+(blocked.runtime?" 步未完成":" 步需要确认"):c.phase==="planning"?"正在分工":c.phase==="working"?"协作中":c.phase==="summary"?(c.summary_waiting?"等待汇总":"正在汇总"):
       c.phase==="failed"?(failed&&count("done")?"部分完成":"协作中断"):c.phase==="cancelled"?"已停止":failed||skipped||cancelled?"部分完成":"已汇总");
   const controlled=c.run&&c.control&&(c.control.can_pause||c.control.can_stop||c.control.can_resume||groupLabel(c.control));
   const actions=controlled&&groupButtons(c.run!,c.control!);
-  if(c.steps.length===1&&!controlled)return html`<div class="at-progress single">${stepRow(c.steps[0],c,true,c.phase==="summary"?label:"")}</div>`;
+  if(c.steps.length===1&&!controlled)return html`<div class="at-progress single">${stepRow(c.steps[0],c,true,c.phase==="summary"||c.phase==="confirm"?label:"")}</div>`;
   if(!c.steps.length)return html`<div class="group-head"><span class="poly-working">${label}</span>${actions}</div>`;
   const open=failed>0||c.phase==="working"||c.phase==="waiting"||!!controlled;
   return html`<div class="group-run"><details class="at-progress" ${open&&"open"}>
@@ -202,7 +203,7 @@ export class Mentions {
   private epoch=0;
   private saving=false;
   constructor(private tool:Tool,private notify:(s:string)=>void,private changed:()=>void,
-    private manual:(field:HTMLTextAreaElement,goal?:string)=>boolean){
+    private manual:(field:HTMLTextAreaElement,goal?:string)=>boolean,private onSaved:()=>void){
     this.list.addEventListener("click",e=>{
       const b=(e.target as Element).closest<HTMLButtonElement>("button");
       if(!b||!this.field)return;
@@ -223,6 +224,10 @@ export class Mentions {
       e.stopPropagation();
       const input=e.target as HTMLSelectElement;
       const form=input.closest<HTMLElement>(".at-agent")!;
+      if(input.name==="permission_mode"){
+        form.dataset.permissionTouched="true";
+        return;
+      }
       form.dataset.touched="true";
       choiceChanged(form,input.name,false);
       form.querySelector(".missing-choice")?.remove();
@@ -418,8 +423,12 @@ export class Mentions {
     const defaults=await this.tool<Prefs>("app_mention_preferences",{action:"get"});
     if(this.epoch!==rev)return;
     this.preferences=defaults;
+    byId("at-title").textContent="助手默认设置";
     byId("at-models").innerHTML=html`${engineIds.map(id=>html`<div class="at-agent" data-engine="${id}">
-      <strong>${engineIcon(id,18)}${engines[id]}</strong>${modelControls()}</div>`)}`.value;
+      <strong>${engineIcon(id,18)}${engines[id]}</strong>${modelControls()}
+      <label class="at-permission"><span>默认权限</span><select name="permission_mode" aria-label="${engines[id]} 默认权限">
+        ${policyChoices(id).map(([value,label,note])=>html`<option value="${value}" title="${note}">${label}</option>`)}
+      </select></label></div>`)}`.value;
     await Promise.all(engineIds.map(async id=>{
       const row=this.settings.querySelector<HTMLElement>('[data-engine="'+id+'"]')!;
       const original=defaults.agents[id];
@@ -429,17 +438,19 @@ export class Mentions {
       model.setAttribute("aria-label",engines[id]+" 默认模型");
       effort.setAttribute("aria-label",engines[id]+" 默认推理强度");
       const option=[...model.options].find(o=>!o.value);
-      if(option)option.text="跟随助手默认";
-      else model.add(new Option("跟随助手默认",""),0);
+      if(option)option.text="默认模型";
+      else model.add(new Option("默认模型",""),0);
       if(!original?.model){model.value="";choiceChanged(row,"model",false)}
       if(model.disabled&&model.options.length===1){
-        model.options[0].text=id==="deepseek"?"使用助手默认值":"未读取到模型，使用助手默认值";
+        model.options[0].text=id==="deepseek"?"默认模型":"未读取到模型";
       }
       if(original?.model&&selection(row).model!==original.model){
         const stale=new Option("已不可用 · "+original.model,"__stale__",true,true);
         stale.disabled=true;model.add(stale);model.value=stale.value;model.disabled=false;
         effort.parentElement!.hidden=true;
       }
+      const permission=row.querySelector<HTMLSelectElement>('[name="permission_mode"]')!;
+      permission.value=configuredAccess(id,defaults.permissions?.[id]);
     }));
     if(this.epoch===rev)byId<HTMLButtonElement>("at-save").disabled=false;
   }
@@ -449,9 +460,11 @@ export class Mentions {
     const rows=[...this.settings.querySelectorAll<HTMLElement>(".at-agent[data-touched]")];
     try{
       this.settings.setAttribute("aria-busy","true");
-      if(rows.length)await this.tool("app_mention_preferences",{action:"save",revision:this.preferences.revision,
-        agents:rows.map(row=>({engine:row.dataset.engine,...selection(row)}))});
-      this.settings.close();this.notify("已保存 @ 助手默认模型");
+      const permissionRows=[...this.settings.querySelectorAll<HTMLElement>(".at-agent[data-permission-touched]")];
+      if(rows.length||permissionRows.length)await this.tool("app_mention_preferences",{action:"save",revision:this.preferences.revision,
+        agents:rows.map(row=>({engine:row.dataset.engine,...selection(row)})),
+        permissions:permissionRows.map(row=>({engine:row.dataset.engine,permission_mode:(row.querySelector<HTMLSelectElement>('[name="permission_mode"]')!).value}))});
+      this.settings.close();this.onSaved();this.notify("已保存助手默认设置");
     }catch(err){byId("at-error").textContent=String(err)}
     finally{this.saving=false;this.settings.removeAttribute("aria-busy")}
   }

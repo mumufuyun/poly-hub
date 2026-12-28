@@ -104,8 +104,20 @@ export function choiceChanged(form: HTMLElement, name: string, remember=true) {
   if(remember)saved.set(form.dataset.choice!, selection(form));
 }
 
+// An accepted send consumes only the exact override used for that send.
+// Never clear an edit made while the receipt was in flight.
+export function consumeChoice(form:HTMLElement){
+  const key=form.dataset.choice;
+  const value=key&&saved.get(key);
+  return ()=>{
+    if(!key||!value||saved.get(key)!==value)return false;
+    saved.delete(key);
+    return form.dataset.choice===key;
+  };
+}
+
 export async function configure(form: HTMLElement, engine: Engine, key: string,
-                                fetch: () => Promise<Catalog>, original?: Choice) {
+                                fetch: () => Promise<Catalog>, original?: Choice, defaultChoice?: Choice) {
   const revision = (revisions.get(form) || 0) + 1;
   delete form.dataset.catalogOffline;
   retryCatalog.delete(form);
@@ -120,23 +132,23 @@ export async function configure(form: HTMLElement, engine: Engine, key: string,
   form.dataset.loading = "true";
   if (!models.has(engine)) models.set(engine, fetch().catch(() => {
     models.delete(engine);
-    return { models: [], note: "模型列表不可用，使用引擎默认值" };
+    return { models: [], note: "模型列表不可用，继续使用当前默认值" };
   }));
   const catalog = (await models.get(engine))!;
   // An inactive collaboration tab keeps its controls in a DocumentFragment.
   if ((!form.isConnected && !(form.getRootNode() instanceof DocumentFragment)) || revisions.get(form) !== revision) return;
   if(!models.has(engine)){
     form.dataset.catalogOffline="true";
-    retryCatalog.set(form,()=>configure(form,engine,key,fetch,original));
+    retryCatalog.set(form,()=>configure(form,engine,key,fetch,original,defaultChoice));
   }
   catalogs.set(form, catalog);
   delete form.dataset.loading;
-  const pref = saved.get(form.dataset.choice) || original;
+  const pref = saved.get(form.dataset.choice) || defaultChoice || original;
   const match = catalog.models.find(m => m.id === pref?.model ||
     (pref?.model && Object.values(m.variants || {}).includes(pref.model)));
   const variant = Object.entries(match?.variants || {}).find(([, id]) => id === pref?.model)?.[0];
   const options = catalog.models.map(m => new Option(m.name, m.id));
-  options.unshift(new Option(original ? "沿用会话模型" : "原生默认", ""));
+  options.unshift(new Option("默认模型", ""));
   model.replaceChildren(...options);
   model.disabled = !catalog.models.length;
   model.value = match?.id || "";

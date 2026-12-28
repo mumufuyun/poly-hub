@@ -13,7 +13,7 @@ import { Studio } from "./studio";
 import {forkLink,indexSessions} from "./forks";
 import {deliveryCaptions,nativeRow,owner,targetPicker,type Room,type RoomResponse} from "./poly";
 import {changeQuote,renderQuotes,showSource,sourceThread,updatePressed,visibleReply,type ReplyDraft} from "./replies";
-import { savedChoices, restoreChoices, choiceChanged, configure, directories, keepTarget, retryCatalogs, selection, setDirectories, type Catalog, type Choice } from "./controls";
+import { savedChoices, restoreChoices, choiceChanged, consumeChoice, configure, directories, keepTarget, retryCatalogs, selection, setDirectories, type Catalog, type Choice } from "./controls";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { byId, engineIcon, html, icon, paint } from "./markup";
 import {
@@ -164,7 +164,7 @@ const newEngine = byId<HTMLSelectElement>("new-engine");
 const replyEngine = byId<HTMLSelectElement>("reply-engine");
 const replySettings = byId<HTMLDetailsElement>("reply-settings");
 const includeContext=byId<HTMLInputElement>("share-context");
-const at=new Mentions(tool,notify,()=>{if(current)drawControls(current)},(field,goal)=>{
+const at=new Mentions(tool,notify,()=>{if(current)drawControls(current);else drawComposer()},(field,goal)=>{
   if(field===draft)return studio.available&&(goal===undefined||studio.show("flow",goal));
   if(field!==newPrompt||current||flow.active)return false;
   if(goal!==undefined){
@@ -173,7 +173,7 @@ const at=new Mentions(tool,notify,()=>{if(current)drawControls(current)},(field,
     newPrompt.focus({preventScroll:true});
   }
   return true;
-});
+},()=>{void refresh()});
 at.connect(draft,"ask-once");
 at.connect(newPrompt,"ask-new");
 const assistantButton=replySettings.querySelector("summary")!;
@@ -255,7 +255,7 @@ function drawComposer(){
   const pid=newProject.value;
   const paths=directories(folders);
   accessPicker(newForm,newEngine.value as Engine,pid,data.interaction_version===1&&!flow.active&&!mentions(newPrompt.value).length,
-    data.agy_access,paths[0]||projectFolders()[0],paths.length>1);
+    data.agy_access,paths[0]||projectFolders()[0],paths.length>1,data.permission_defaults);
   const origin=byId<HTMLSelectElement>("origin");
   if(flow.active){
     const key=pid+"/"+flow.first;
@@ -410,7 +410,8 @@ function setupChoices(select: HTMLSelectElement) {
   const original = form===continuation&&current ? originalChoice(current,engine) : undefined;
   const key = form === continuation ? current!.key : "new";
   if (form === continuation) replyIdentity = JSON.stringify([key, engine, original?.model, original?.reasoning_effort]);
-  void configure(form, engine, key, () => tool<Catalog>("app_list_models", { engine }), original ? {} : undefined);
+  void configure(form, engine, key, () => tool<Catalog>("app_list_models", { engine }), original ? {} : undefined,
+    data?.assistant_defaults?.[engine]);
 }
 
 function projectFolders() {
@@ -682,7 +683,12 @@ function reviewNative(id:string){
 function drawDashboard(d: Dashboard) {
   nativeInputs(d as Dashboard & {pending_inputs?:NativeInput[]});
   markSessions(d,pendingNative);
+  const previous=data?.assistant_defaults;
   data = d;
+  for(const select of current?[newEngine,replyEngine]:[newEngine]){
+    const id=select.value as Engine;
+    if(JSON.stringify(previous?.[id])!==JSON.stringify(d.assistant_defaults?.[id]))setupChoices(select);
+  }
   byId("maintenance").querySelector<HTMLElement>('[data-action="scan"]')!.hidden=!!d.setup&&d.setup.revision>=0;
   byId("missing-assistant").hidden=!d.setup||!engineIds.every(e=>d.engines[e]?.available===false);
   indexSessions(d.sessions);
@@ -1038,7 +1044,10 @@ function drawControls(c: Conversation) {
   const stopped=!imported&&!job&&!c.poly&&last?.status==="cancelled"&&last.engine===c.engine&&
     !!sid&&(last.resolved_session_id||last.session_id)===sid;
   const caption=stopping(state)||(activeDecision?(activeDecision.kind==="external"?activeDecision.question:activeDecision.kind==="ask"?"等待回答":"等待确认"):delivery?.waiting||(delivery&&deliveryCaptions[delivery.phase]));
-  paint("run-status",c.poly||covered&&!stopping(state)?html``:caption?html`<span class="job-state" role="status">${engines[activeDecision?.engine||job?.engine||c.engine]} · ${caption}</span>`:runStatus(stopped?last:c.job||job,c.session));
+  const liveText=c.detail?.turns?.slice().reverse().find(t=>t.role==="assistant"&&t.text.trim())?.text.trim()||"";
+  const liveTools=c.detail?.live_activity?.tools||[];
+  const progress=liveText||liveTools.slice(-4).join(" · ")||caption||"";
+  paint("run-status",c.poly||covered&&!stopping(state)?html``:caption?html`<span class="job-state" role="status">${engines[activeDecision?.engine||job?.engine||c.engine]} · ${caption}</span>`:runStatus(stopped?last:c.job||job,c.session,progress));
   const timer=byId(covered?"session-route":"run-status").querySelector<HTMLElement>("time:empty");
   if(timer)tickTimer(timer);
   const stop = byId("native-turn");
@@ -1072,7 +1081,7 @@ function drawControls(c: Conversation) {
   const steer=c.intent?.kind==="steer";
   accessPicker(continuation,engine,JSON.stringify([c.key,c.dest,c.reference?.sources.map(x=>x.seq)]),
     data?.interaction_version===1&&!withTeam&&!steer,data?.agy_access,
-    c.job?.cwd||c.session?.cwd||c.detail?.session.cwd,!!(c.job?.extra_dirs||c.detail?.jobs[0]?.extra_dirs)?.length);
+    c.job?.cwd||c.session?.cwd||c.detail?.session.cwd,!!(c.job?.extra_dirs||c.detail?.jobs[0]?.extra_dirs)?.length,data?.permission_defaults);
   // @ has its own per-assistant routing. Never fork the summary thread
   // because a previous single-assistant draft requested a separate turn.
   if(withTeam&&room&&c.dest===""){c.dest=undefined;setupChoices(replyEngine)}
@@ -2357,9 +2366,17 @@ async function submit(form: HTMLFormElement, run: boolean) {
   if(invited.length&&form===continuation&&(!current||!sessionId(current)))
     throw new Error("请在主会话中使用 @ 编排");
   slash.close();at.close();
-  const {args:permissions,commit:commitAccess}=accessChoice(form,engine as Engine);
-  if(permissions.permission_mode&&(!run&&form===newForm||invited.length||data?.interaction_version!==1))
+  // Only single-agent dispatch accepts a turn-level permission. A saved
+  // task does not run and @ delegates use their own configured defaults.
+  const access=invited.length?undefined:accessChoice(form,engine as Engine);
+  const permissions=form===newForm&&!run?undefined:access?.args;
+  if(permissions?.permission_mode&&data?.interaction_version!==1)
     throw Error("当前发送方式不能应用所选权限，请核对后重新选择");
+  const resetChoice=consumeChoice(form);
+  const commitChoices=()=>{
+    access?.commit();
+    if(resetChoice()&&(form===newForm||current))setupChoices(form===newForm?newEngine:replyEngine);
+  };
   const choice = {...selection(form),...permissions,...(skills.length?{skills}:{})};
   let started: Job | undefined;
   let target = current;
@@ -2424,7 +2441,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
         };
         if(modern){
           const result=await turns.submit(method,args,intent);
-          commitAccess();
+          commitChoices();
           if(result.queued){
             finishDraft(target,before,intent,true,skills);
             showQueued(result.queued);
@@ -2433,7 +2450,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
           job=result.job!;
         }else {
           ({job}=await tool<{job:Job}>(method,args));
-          commitAccess();
+          commitChoices();
         }
       }catch(err){
         if(newLock)await refresh(true);
@@ -2479,7 +2496,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
       };
       if(modern){
         const result=await turns.submit("app_dispatch",args,intent,from.sessionId?undefined:target.job?.id);
-        commitAccess();
+        commitChoices();
         if(result.queued){
           finishDraft(target,prompt,intent,false,skills);
           showQueued(result.queued);
@@ -2489,7 +2506,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
         if(current?.key===target.key&&current.intent===intent)current.intent=undefined;
       }else {
         started=(await tool<{job:Job}>("app_dispatch",args)).job;
-        commitAccess();
+        commitChoices();
       }
     }
     if(current?.key===target.key)target=current;
@@ -2508,7 +2525,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
     if (run) {
       const result=await tool<{job:Job;root?:string;room?:Room}>(invited.length?"app_mention_send":"app_dispatch",
         invited.length?{...payload,token:requestId(),invited}:payload);
-      commitAccess();
+      commitChoices();
       if(result.root&&result.room){
         const {job,root,room}=result;
         // Only a successful creation can take us out of an incompatible
@@ -2534,6 +2551,7 @@ async function submit(form: HTMLFormElement, run: boolean) {
       started=result.job;
     } else {
       await tool("app_create_task", { ...payload, title: prompt.trim().split("\n")[0].slice(0, 48), run_immediately: false });
+      commitChoices();
     }
     if(unchangedDraft())clearSent();
     if (JSON.stringify(paths) === JSON.stringify(directories(folders)) && !hasDraft(newPrompt)) {
@@ -2610,7 +2628,7 @@ listen(document,"click", event => {
     if(expand){
       const caption=toggle.querySelector<HTMLElement>(".run-caption")!;
       const update=details.querySelector<HTMLElement>(".run-update")!;
-      update.hidden=!update.textContent||caption.scrollWidth<=caption.clientWidth;
+      update.hidden=false;
       const start=data?.jobs.find(j=>j.id===toggle.dataset.id)?.started_at;
       const timer=details.querySelector<HTMLElement>("time")!;
       if(start&&Number.isFinite(Date.parse(start))){

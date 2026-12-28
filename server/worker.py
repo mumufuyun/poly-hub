@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager,ExitStack
 import execution_control as control
+import execution_events as execution_progress
 import agy_review
 import agy_policy
 import agy_acp,interactive_acp
@@ -163,6 +164,7 @@ def build_command(
     extra_dirs: list[str] | None = None,
     fork_source: str = "",
     agy_mode: str = "execute",
+    permission_mode: str = "",
 ) -> tuple[list[str], str | None]:
     if fork_source and (engine!="codex" or session_id):
         return [], "分支必须使用独立的 Codex 会话"
@@ -175,7 +177,9 @@ def build_command(
         agy_bin = ar.find_bin("agy", ar.AGY_BIN_CANDIDATES)
         if not agy_bin:
             return [], "未找到 agy CLI（~/.local/bin/agy）。"
-        cmd = [agy_bin, "-p", prompt, "--output-format", "json"]
+        # Stream structured public lifecycle events so Poly Hub can show the
+        # same live progress that the native Antigravity client receives.
+        cmd = [agy_bin, "-p", prompt, "--output-format", "stream-json", "--print-timeout", "600s"]
         # Poly Hub normally inherits the Harness policy. The plan modes below
         # remain explicit internal modes for planner/review turns only. A
         # shared, copied, or empty workspace must not silently turn into a
@@ -209,6 +213,10 @@ def build_command(
             return [], "未找到 codex CLI。"
         eff_model,eff_effort = model,reasoning_effort
         cmd = [codex_bin, "exec", "--json", *additions]
+        if permission_mode == "full":
+            # Preserve an explicit full-access choice when app-server is not
+            # available and the worker has to use Codex CLI.
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
         if fork_source or session_id:
             cmd.append("fork" if fork_source else "resume")
         else:
@@ -251,7 +259,13 @@ def build_command(
         dsh_bin = ar.find_bin("dsh", ar.DSH_BIN_CANDIDATES)
         if not dsh_bin:
             return [], "未找到 DeepSeek Harness CLI（dsh）。"
+        # The legacy CLI path carries explicit --add-dir grants. Do not
+        # downgrade a requested interactive turn if ACP lacks that capability.
+        if permission_mode=="interactive" or (not permission_mode and not extra_dirs):
+            return [dsh_bin, "--profile", "acp"], None
         cmd = [dsh_bin, "--profile", "headless", "--json", *additions]
+        if permission_mode == "full":
+            cmd.extend(["--permission-mode", "danger-full-access", "--approval-policy", "never"])
         if session_id:
             cmd.extend(["--session-id", session_id])
         cmd.extend(["--", prompt])
@@ -693,6 +707,15 @@ def run_one(data_dir: str, job_id: str):
                 workspace=studio.scope_mode(conn,job)
                 agy_mode="isolated_plan" if strict else "isolated" if workspace in ("copy","empty") else "execute"
                 mode=job["permission_mode"]
+                # Standalone jobs and delegate steps use the configured
+                # Harness default. Planner and summary jobs keep their
+                # internal safe execution policy.
+                ordinary=agy_policy.ordinary(access=access, role=isolated[0] if isolated else "",
+                    step=step_role, protected=protected, workspace=workspace, agy_mode=agy_mode)
+                if not mode and not fork_source and ordinary and (not at or at["part_role"]=="delegate"):
+                    mode=mentions.default_permission(conn,engine)
+                    if mode:
+                        job=dict(job,permission_mode=mode)
                 live_input.validate_mode(engine,mode)
                 if mode and (strict or fork_source or workspace!="shared"):
                     raise ValueError("当前工作区无法使用指定权限，未执行")
@@ -709,6 +732,7 @@ def run_one(data_dir: str, job_id: str):
                     extra_dirs=extra_dirs,
                     fork_source=fork_source,
                     agy_mode=agy_mode,
+                    permission_mode=mode,
                 )
                 if at and at["part_role"]=="planner" and not err_msg:
                     schema=Path(__file__).with_name("mention-plan.schema.json")
@@ -761,19 +785,41 @@ def run_one(data_dir: str, job_id: str):
                     stream=KimiStream() if engine=="kimi" and "--output-format" in cmd and "stream-json" in cmd else None
                     if stream:stream.sid=effective_sid
                     if engine=="deepseek" and "--json" in cmd:stream=dispatch_events.DeepSeekStream(effective_sid)
+                    agy_stream=engine=="agy" and "--output-format" in cmd and "stream-json" in cmd
                     chunks: list[str] = []
                     total_len = 0
                     with control.local_process(data_dir,job_id,proc) as wait_child:
                         if proc.stdout:
                             with proc.stdout:
                                 for line in proc.stdout:
+                                    if agy_stream:
+                                        try:
+                                            packet=json.loads(line)
+                                            execution_progress.stream_event(conn, job_id, engine, packet)
+                                            packet_sid=(packet.get("conversation_id") or packet.get("conversationId")) if isinstance(packet,dict) else None
+                                            if isinstance(packet_sid,str) and packet_sid and not effective_sid:
+                                                effective_sid=packet_sid
+                                                with conn:
+                                                    conn.execute("UPDATE jobs SET resolved_session_id=? WHERE id=? AND status='running'",(effective_sid,job_id))
+                                        except (TypeError, ValueError, RecursionError):
+                                            pass
                                     if stream:
+                                        try:
+                                            packet=json.loads(line)
+                                            execution_progress.stream_event(conn, job_id, engine, packet)
+                                        except (TypeError, ValueError, RecursionError):
+                                            pass
                                         stream.feed(line)
                                         if stream.sid and not effective_sid and not stream.error:
                                             effective_sid=stream.sid
                                             with conn:
                                                 conn.execute("UPDATE jobs SET resolved_session_id=? WHERE id=? AND status='running'",(effective_sid,job_id))
                                         continue
+                                    if engine == "codex" and "--json" in cmd:
+                                        try:
+                                            execution_progress.stream_event(conn, job_id, engine, json.loads(line))
+                                        except (TypeError, ValueError, RecursionError):
+                                            pass
                                     append_log(log_file, line.rstrip("\n"))
                                     if engine == "codex" and not effective_sid and (new_sid := codex_thread(line)):
                                         if new_sid == fork_source:
@@ -787,7 +833,12 @@ def run_one(data_dir: str, job_id: str):
                                         total_len += len(line)
                         rc = wait_child()
 
-                    if stream:return "",rc,stream.result(rc)
+                    if stream:
+                        streamed=stream.result(rc)
+                        execution_progress.append(conn, job_id, source=engine, kind="status",
+                                        name=engine, status="completed" if streamed[0] else "failed",
+                                        text="本轮已完成" if streamed[0] else (streamed[3] or "本轮未完成"))
+                        return "",rc,streamed
                     raw_out = "".join(chunks)
                     parsed=parse_engine_output(
                         engine, raw_out, effective_sid, rc, last_msg_file, cwd, started_epoch
@@ -804,8 +855,6 @@ def run_one(data_dir: str, job_id: str):
 
                 check_turbo=None
                 if engine=="agy" and agy_mode=="execute":
-                    ordinary=agy_policy.ordinary(access=access, role=isolated[0] if isolated else "",
-                        step=step_role, protected=protected, workspace=workspace, agy_mode=agy_mode)
                     check_turbo=agy_policy.resolve(conn,job,cmd,cwd,effective_sid,extra_dirs,ar,ordinary,
                         lambda note:append_log(log_file,"[Poly Hub · Antigravity] "+note))
 
@@ -813,7 +862,10 @@ def run_one(data_dir: str, job_id: str):
                     control.check(conn,job_id)
                     # Ordinary Kimi print mode forces auto even on resume. Never
                     # fall back to print for interactive turns. Planner is tool-limited.
-                    if (engine=="kimi" and cmd[1:]==["acp"]) or (engine=="deepseek" and mode=="interactive"):
+                    # Native-first default. DeepSeek's ACP profile carries the
+                    # Harness approval and question channel, so an empty mode
+                    # uses ACP just like an explicit interactive request.
+                    if (engine=="kimi" and cmd[1:]==["acp"]) or (engine=="deepseek" and cmd[1:]==["--profile","acp"]):
                         return interactive_acp.execute(conn,job,cmd,sid,prompt,effective_model,extra_dirs)
                     if engine=="agy" and agy_mode=="execute":
                         if check_turbo:check_turbo(cmd,sid)
@@ -841,12 +893,12 @@ def run_one(data_dir: str, job_id: str):
                         except codex_rpc.NoServer:
                             if native_network_required:
                                 append_log(log_file,
-                                           "[Poly Hub Warning] Codex app-server 不可用，回退 CLI，由 Codex 原生权限处理网络")
+                                           "[Poly Hub Warning] Codex app-server 不可用，回退 CLI，由 Codex 权限配置处理网络")
                             append_log(log_file,"Codex app-server unavailable before thread/start. Starting a fresh CLI thread.")
                         except codex_native.NativeError as err:
                             result=conn.execute("SELECT resolved_session_id FROM jobs WHERE id=?",(job_id,)).fetchone()
                             return "",1,(False,result[0] or sid,"",str(err))
-                    if mode and mode!="sandbox":
+                    if mode and mode not in ("sandbox", "full"):
                         return "",1,(False,sid,"","无法使用指定权限或交互连接，未发送。请在原助手处理或另开会话。")
                     return invoke(cmd,sid)
 
@@ -886,7 +938,8 @@ def run_one(data_dir: str, job_id: str):
                     more=("仅确认当前这一次，遵守原生审批。"+dialogue.pack(info) if confirm else "用户补充："+reply)
                     more="继续该步骤，不重复已执行的操作。"+more
                     follow,problem=build_command(engine,more,resolved_sid,cwd,effective_model,
-                        job["reasoning_effort"] or "",agy_project_id,last_msg_file,extra_dirs,agy_mode=agy_mode)
+                        job["reasoning_effort"] or "",agy_project_id,last_msg_file,extra_dirs,
+                        agy_mode=agy_mode,permission_mode=mode)
                     if problem:raise ValueError(problem)
                     if engine=="codex" and (strict or workspace in ("copy","empty")):
                         follow[2:2]=["--sandbox","read-only" if strict else "workspace-write"]

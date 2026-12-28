@@ -148,9 +148,12 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  w.testFolders=[];
  await click('#new-folders [data-action=pick]');
  assert.equal($('#new-folders [data-path]').dataset.path,"/示例/对照材料");
+ await change('#new-form .access-mode select','turbo');
  $('#new-form textarea').value='目录多选验收';
  await click('#new-form [value=save]');
  const args=last("app_create_task");
+ assert.equal(args.permission_mode,undefined,"saved tasks do not receive execution-only permissions");
+ assert.equal($("#new-form .access-mode select").value,"interactive","a saved draft cannot grant the next task extra access");
  assert.equal(args.model,"demo-agy-b-high");
  assert.equal(args.reasoning_effort,"high");
  assert.equal(args.cwd,"/示例/对照材料");
@@ -406,13 +409,17 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
  assert.ok(!d.querySelector('[data-action=transfer-current],#reply-mode'));
  {
    const app=w.previewApp,original=app.callServerTool;
-   let attempts=[],runtime=false;
+   let attempts=[],runtime=false,confirmPlan=true;
    app.callServerTool=async msg=>{
      if(msg.name==="app_mention_retry"){attempts.push(msg.arguments);return {structuredContent:{ok:true}}}
      const res=await original.call(app,msg);
      if(msg.name==="app_poly_detail"){
        const event=res.structuredContent.poly.events.at(-1), c=event.coordination;
        if(c){
+         if(confirmPlan){
+           event.coordination={phase:"confirm",steps:c.steps.map(s=>({...s,status:"pending",job:undefined}))};
+           return res;
+         }
          c.lead=event.job;
          Object.assign(c.steps[1],{engine:"agy",status:"failed",job:"interrupted",denied:true,retry:[2,3],
            search:{folder:"/示例/文件",pattern:"*任务*",depth:3,ignore_case:true,signature:"a".repeat(64)}});
@@ -422,6 +429,10 @@ const model='#new-form [name=model]', effort='#new-form [name=reasoning_effort]'
      }
      return res;
    };
+   await click("[data-action=refresh]");
+   assert.ok($('.at-progress summary').textContent.includes("等待确认方案"));
+   assert.ok(!d.querySelector('[data-turn-confirm]:not([data-turn-confirm=""])'));
+   confirmPlan=false;
    await click("[data-action=refresh]");
    assert.ok($('.at-progress summary').textContent.includes("第 2 步需要确认"));
    assert.ok($('.at-progress summary').textContent.includes("1 失败"));

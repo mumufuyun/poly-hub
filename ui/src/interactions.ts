@@ -1,52 +1,43 @@
 import {byId,engineIcon,html,icon,paint} from "./markup";
 import {engines,type Engine,type Dashboard} from "./model";
 
-type Option=[string,string,string];
-const policies:Record<Engine,Option[]>={
-  codex:[["","原生","沿用 Codex 设置"],["read","只读","只读沙箱，禁用联网与提权"],
-    ["ask","按需批准","工作区可写，超出范围时请求批准"],["full","完全访问","本轮不受沙箱限制，发送前再次确认"]],
-  agy:[["","跟随原生","按工作区设置选择桌面极速或命令行权限"],
-    ["interactive","按需批准","本轮由 Antigravity 请求授权，无法交互时停止"],
-    ["turbo","本轮极速","仅这次自动执行，发送前确认"],
-    ["sandbox","沙箱","启用命令行沙箱，无法接收实时审批"],
-    ["workspace","工作区偏好","发送前重新选择是否跟随桌面极速"]],
-  kimi:[["","原生","交互连接，沿用 Kimi 会话模式"],["manual","手动审批","要求手动审批，已有模式不符时停止"]],
-  deepseek:[["","后台","使用 headless 配置，无法接收实时审批"],["interactive","交互","使用独立 ACP 配置，模型和账号可能不同"]]
+export type Option=[string,string,string];
+export const policies:Record<Engine,Option[]>={
+  codex:[["ask","请求批准","由 Codex 在需要时请求批准"],["full","完全访问","本轮完全访问，不再请求批准"]],
+  agy:[["interactive","请求确认","由 Antigravity 在需要时请求确认"],["turbo","极速","自动执行，不再重复确认"]],
+  kimi:[["manual","请求批准","由 Kimi 在需要时请求批准"],["full","自动执行","使用 Kimi 的自动执行模式"]],
+  deepseek:[["interactive","请求批准","由 DeepSeek 在需要时请求批准"],["full","完全访问","本轮完全访问，不再请求批准"]]
 };
+export const defaultPermissionMode:Record<Engine,string>={
+  codex:"ask",agy:"interactive",kimi:"manual",deepseek:"interactive",
+};
+export function policyChoices(engine:Engine){return policies[engine].slice()}
+export function configuredAccess(engine:Engine,requested?:string){
+  return requested && policies[engine].some(c=>c[0]===requested) ? requested : defaultPermissionMode[engine];
+}
 export function accessPicker(form:HTMLElement,engine:Engine,key:string,enabled:boolean,
-    profile?:Dashboard["agy_access"],cwd="",extra=false){
+    profile?:Dashboard["agy_access"],cwd="",extra=false,
+    defaults?:Partial<Record<Engine,string>>){
   const field=form.querySelector<HTMLElement>(".access-mode")!;
   const input=field.querySelector("select")!;
   field.hidden=!enabled;
   const identity=JSON.stringify([enabled,engine,key]);
-  const before=field.dataset.key===identity?input.value:"";
-  const workspace=profile?.workspaces?.[cwd];
-  const reason=profile?.reason||workspace?.reason||(extra?"含附加目录":"");
+  const choices=policies[engine].slice();
+  const configured=configuredAccess(engine,defaults?.[engine]);
   const agy=engine==="agy";
-  const hint=agy?JSON.stringify([reason,workspace?.choice,!!profile]):"";
+  const hint=JSON.stringify([configured,agy]);
   if(field.dataset.key===identity&&field.dataset.hint===hint)return;
   field.dataset.key=identity;
   field.dataset.hint=hint;
-  const choices=policies[engine].slice();
-  if(agy&&profile){
-    if(reason)choices[0]=["","命令行",reason+"，沿用命令行权限"];
-    else if(workspace?.choice==="follow")choices[0]=["","极速","跟随桌面极速，发送时复核权限"];
-    else if(workspace?.choice==="cli")choices[0]=["","命令行","此工作区按命令行规则执行"];
-    else choices[0]=["","跟随原生","桌面已开启极速，首次使用时确认工作区权限"];
-  }
-  if(agy&&reason&&workspace?.choice==="follow")
-    choices[4]=["workspace","停止跟随","发送前确认改用命令行权限"];
   input.replaceChildren(...choices.map(([value,label,note])=>{
-    const unavailable=agy&&(value==="turbo"||value==="workspace"&&workspace?.choice!=="follow")&&!!reason;
-    const option=new Option(label+" · "+(unavailable?reason:note),value);
-    option.disabled=unavailable;
-    return option;
+    return new Option(label+" · "+note,value);
   }));
-  input.value=before;
+  input.value=configured;
+  field.dataset.default=configured;
   input.onchange=()=>{
     const [value,label,note]=choices.find(c=>c[0]===input.value)!;
     field.dataset.mode=value;
-    field.toggleAttribute("data-turbo",agy&&(value==="turbo"||!value&&label==="极速"));
+    field.toggleAttribute("data-turbo",agy&&value==="turbo");
     field.querySelector("span")!.textContent=label;
     input.title=engines[engine]+" · "+note;
   };
@@ -55,7 +46,7 @@ export function accessPicker(form:HTMLElement,engine:Engine,key:string,enabled:b
 export function accessChoice(form:HTMLElement,engine:Engine){
   const field=form.querySelector<HTMLElement>(".access-mode");
   const input=field?.querySelector("select");
-  if(!input||!field||field.hidden||!input.value)return {args:{},commit:()=>{}};
+  if(!input||!field||field.hidden)return {args:{},commit:()=>{}};
   if(input.selectedOptions[0]?.disabled)throw Error("工作区权限已变化，请重新选择权限");
   if(!policies[engine].some(c=>c[0]===input.value))throw Error("助手已变化，请重新选择权限");
   const permission_mode=input.value, option=input.selectedOptions[0];
@@ -63,7 +54,9 @@ export function accessChoice(form:HTMLElement,engine:Engine){
   // to a different session, recipient or control instance.
   return {args:{permission_mode},commit(){
     if(input.selectedOptions[0]!==option)return;
-    input.value="";
+    // A deliberate override applies to this send only. New turns return to
+    // the configured Harness default.
+    input.value=field.dataset.default||defaultPermissionMode[engine];
     input.dispatchEvent(new Event("change"));
   }};
 }

@@ -6,13 +6,15 @@ import {forkLink} from "./forks";
 import {historySources,quotable,replyAction,type Source} from "./replies";
 import type {ForkLink} from "./model";
 import type {Row} from "./transcript";
-import {engineIds,engines,shortNames,type Engine,type Session,type Dashboard,type Job,type TaskLink} from "./model";
+import {engineIds,engines,shortNames,promptText,type Engine,type Session,type Dashboard,type Job,type TaskLink} from "./model";
 
 export type Participant={key:string;engine:Engine;label:string;ack:number;last:number;step?:boolean;viewOnly?:boolean;failed?:boolean;clock?:string;linked?:boolean;unavailable?:boolean};
+export type LiveExecutionEvent={seq:number;job:string;at:string;source:string;kind:string;name?:string;status?:string;text?:string;input?:string;output?:string;path?:string};
+export type LiveExecution={job:string;engine:Engine;status:Job["status"]|string;started_at?:string;updated_at?:string;events:LiveExecutionEvent[];total:number;counts?:Record<string,number>;current?:string;elapsed_seconds?:number;source_available?:boolean;notice?:string};
 export type Entry=ForkLink & {stop_state?:Job["stop_state"];can_continue?:boolean;excluded?:boolean;native_delivery?:Job["native_delivery"];coordination?:Coordination;seq:number;native:string;engine:Engine;prompt:string;reply:string;job?:string;task_id?:string;
   reply_to?:number[];reply_sources?:Source[];anchor_seq?:number;anchor_used?:boolean;
   status:Job["status"];kind:"native"|"origin"|"say"|"call";context_mode?:string;model?:string;reasoning_effort?:string;
-  execution?:{engine:Engine;session:string;job?:string;status:Job["status"];trace_available?:boolean}};
+  execution?:{engine:Engine;session:string;job?:string;status:Job["status"];trace_available?:boolean};live_execution?:LiveExecution};
 export type Room={reply_version?:number;extra_dirs?:string[];conversation_id?:string;requests?:import("./dialogue").Decision[];pending?:number;assets?:import("./dialogue").Reference[];studio?:import("./studio").Overview;root:string;version:number;owner:string;members:Participant[];events?:Entry[];more?:boolean;missing?:string[];task_links?:TaskLink[]};
 export type RoomResponse=
   | {poly:Room;revision?:string;unchanged?:false}
@@ -32,6 +34,19 @@ function hasThread(e:Entry,room:Room){
   return !!e.native&&e.native.startsWith(e.engine+":")&&!/:poly-[a-f0-9]{32}$/.test(e.native)&&
     !room.missing?.includes(e.native)&&!!room.members?.some(m=>m.key===e.native&&!m.unavailable);
 }
+function progressLabel(kind:string){
+  return ({tool_call:"工具调用",tool_result:"工具结果",file_change:"文件变更",permission:"权限请求",error:"错误",status:"状态"} as Record<string,string>)[kind]||"执行事件";
+}
+function progressStatus(value:string){
+  return ({in_progress:"进行中",pending:"等待中",waiting:"等待确认",completed:"已完成",failed:"失败",cancelled:"已停止",connected:"已连接"} as Record<string,string>)[value]||value;
+}
+function progressBody(event:LiveExecutionEvent){
+  return [event.text,event.output,event.path?`路径：${event.path}`:""].filter(Boolean).join("\n");
+}
+function progressTime(value:string){
+  const parsed=Date.parse(value||"");
+  return Number.isFinite(parsed)?new Date(parsed).toLocaleTimeString("zh-CN",{hour12:false}):value?.slice(11,19)||"";
+}
 // The disclosure and stop control are siblings. A stop click cannot navigate
 // or expand the wrong task, even with multiple runs inside one conversation.
 function runLine(e:Entry,room:Room){
@@ -44,29 +59,40 @@ function runLine(e:Entry,room:Room){
   const model=[step?.model||(!step&&e.model),step?.reasoning_effort||(!step&&e.reasoning_effort)].filter(Boolean).join(" · ");
   const caption=e.native_delivery?.waiting??(phase?deliveryCaptions[phase]:state==="queued"?"等待执行":"执行中");
   const status=step?.stop_state||e.stop_state;
-  const label=phase==="withdraw"?caption:stopping(status)||(step?.task&&state==="running"?step.task:caption);
+  const live=e.live_execution;
+  const liveCurrent=live?.current||live?.notice||"";
+  const label=phase==="withdraw"?caption:stopping(status)||(liveCurrent||((step?.task&&state==="running")?step.task:caption));
   const controls="run-details-"+e.seq;
   const external=phase==="active";
   return html`<div class="poly-answer" data-seq="${e.seq}">
     <div class="run-shell">
       <div class="run-line">
         <button type="button" class="run-toggle ${step?"at-row":""}" data-action="run-toggle" data-id="${id}"
-                aria-expanded="false" aria-controls="${controls}" title="展开执行详情" aria-description="执行详情">
+                aria-expanded="true" aria-controls="${controls}" title="收起执行过程" aria-description="执行过程">
           ${engineIcon(engine,16)}<b>${engines[engine]}</b><i class="status ${state}" aria-hidden="true"></i>
-          <span class="run-caption clip" role="status">${label}</span>${icon("right",14)}
+          <span class="run-caption clip" role="status">${label}</span>
+          ${live?.total&&html`<span class="run-live-count" role="status">${live.total} 条事件</span>`}
+          ${icon("right",14)}
         </button>
         ${id&&html`<div class="turn-actions" data-turn-job="${id}" data-turn-title="${(step?.task||e.prompt).slice(0,80)}"
           data-turn-stop="${phase==="withdraw"?"":e.job||id}" data-native-stop="${String(external)}" data-stop-state="${status}" data-stop-group="${e.coordination?.control?.can_stop?e.coordination.run:""}" data-turn-after="${e.job||id}"
           data-stop-label="${phase==="pending"||phase==="submitting"?"撤回":""}" data-turn-active></div>`}
       </div>
-      <div id="${controls}" class="run-details" hidden>
+      <div id="${controls}" class="run-details">
         ${external&&html`<p class="run-help" role="status" hidden>这轮由 Codex 控制。请在 Codex 客户端打开对应会话，点击停止。</p>`}
-        <p class="run-update" hidden>${step?.task}</p>
+        ${live?.events?.length&&html`<section class="live-execution" aria-label="执行进度">
+          <header class="live-execution-head"><b>执行进度</b></header>
+          <div class="live-events">
+            ${live.events.map(event=>html`<article class="live-event ${event.kind}">
+              <div class="live-event-top"><span>${progressLabel(event.kind)}${event.name?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
+              ${progressBody(event)&&html`<pre>${progressBody(event)}</pre>`}
+            </article>`)}
+          </div>
+        </section>`}
         <div class="run-meta">
           <time class="timer" hidden></time>
           ${model&&html`<span>${model}</span>`}
-          ${target&&html`<button type="button" data-action="${step?"at-visit":"poly-native"}" data-id="${target}">查看原生会话 ${icon("right",12)}</button>`}
-          ${id&&html`<button type="button" data-action="job" data-id="${id}">执行记录 ${icon("right",12)}</button>`}
+          ${target&&html`<button type="button" class="run-open" data-action="${step?"at-visit":"poly-native"}" data-id="${target}">打开原会话 ${icon("right",12)}</button>`}
         </div>
       </div>
     </div>

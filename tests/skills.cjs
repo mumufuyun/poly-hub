@@ -53,6 +53,7 @@ const key=async(f,key)=>{f.dispatchEvent(new w.KeyboardEvent("keydown",{key,bubb
   await change("#new-form .at-route","[新建]");
   await click("#start");
   const sent=last("app_mention_send");
+  assert.equal(sent.permission_mode,undefined,"delegated steps use their own assistant defaults");
   assert.equal(sent.prompt,"@Codex[新建]【技能 review】 检查 @Kimi【技能 kimi-guide】 复核 @Codex【技能 notes】 记录");
   assert.equal(JSON.stringify(sent.skills.map(s=>[s.engine,s.seat])),JSON.stringify([["codex",1],["kimi",2],["codex",3]]));
   assert.ok(!$(chip));
