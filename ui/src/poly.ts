@@ -28,7 +28,7 @@ export function nativeRow(parent:Session,m:Participant):Session{
     live_state:"idle",live_detail:"",active_job:null,derived_from:undefined,model:"",reasoning_effort:undefined};
 }
 export const deliveryCaptions={confirm:"等你确认",approved:"正在核对设置",submitting:"正在发送",
-  pending:"等待原会话接收",withdraw:"正在撤回",active:"执行中"};
+  pending:"已提交",withdraw:"正在撤回",active:"执行中"};
 
 function hasThread(e:Entry,room:Room){
   return !!e.native&&e.native.startsWith(e.engine+":")&&!/:poly-[a-f0-9]{32}$/.test(e.native)&&
