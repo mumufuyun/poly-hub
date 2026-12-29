@@ -20,6 +20,14 @@ class Capabilities(TestCase):
             cmd,err=worker.build_command(engine,text,sid,self.dir,"","","",self.dir/"last",agy_mode=mode)
         self.assertFalse(err)
         return cmd
+    def test_public_reasoning_summary_never_reads_raw_thought(self):
+        self.assertEqual(codex_rpc.public_reasoning_summary({
+            "type":"reasoning",
+            "summary":[{"text":"先核对数据来源"},{"text":"再验证结论"}],
+            "text":"这是不应读取的原始推理"}), "先核对数据来源\n再验证结论")
+        self.assertEqual(codex_rpc.public_reasoning_summary({
+            "type":"reasoning", "text":"只有原始推理，没有公开摘要"}), "")
+
     def test_defaults_do_not_replace_native_configuration(self):
         for engine in ('codex','agy','kimi','deepseek'):
             for sid in ("","history"):

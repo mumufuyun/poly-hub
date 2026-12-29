@@ -20,6 +20,21 @@ from codex_native import NativeError
 INTERRUPT_WAIT = 6.0
 
 
+def public_reasoning_summary(item):
+    """Read only provider-labelled reasoning summaries, never raw thought text."""
+    value=item.get("summary") or item.get("summaryText")
+    if isinstance(value,dict):
+        value=value.get("text") or value.get("summary") or ""
+    if isinstance(value,list):
+        parts=[]
+        for part in value:
+            if isinstance(part,dict):
+                part=part.get("text") or part.get("summary") or ""
+            if isinstance(part,str) and part.strip():parts.append(part.strip())
+        value="\n".join(parts)
+    return value.strip() if isinstance(value,str) else ""
+
+
 def client_version():
     root = Path(__file__).resolve().parents[1]
     for manifest in (root/".codex-plugin/plugin.json",root/"plugin.json",root.parent/"package.json"):
@@ -360,6 +375,10 @@ class Session:
         typ=str(item.get("type") or "")
         status=str(item.get("status") or ("in_progress" if started else "completed"))
         if typ == "reasoning":
+            summary=public_reasoning_summary(item)
+            if summary:
+                progress.append(self.db, self.jid, source="codex", kind="reasoning",
+                                name="推理", status=status, text=summary)
             return
         if typ == "commandExecution":
             output=item.get("aggregatedOutput") or item.get("output") or ""

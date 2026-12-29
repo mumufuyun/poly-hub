@@ -35,7 +35,7 @@ function hasThread(e:Entry,room:Room){
     !room.missing?.includes(e.native)&&!!room.members?.some(m=>m.key===e.native&&!m.unavailable);
 }
 function progressLabel(kind:string){
-  return ({tool_call:"工具调用",tool_result:"工具结果",file_change:"文件变更",permission:"权限请求",error:"错误",status:"状态"} as Record<string,string>)[kind]||"执行事件";
+  return ({reasoning:"推理",action:"执行动作",file_change:"文件变更",permission:"权限请求",error:"错误",status:"状态"} as Record<string,string>)[kind]||"执行事件";
 }
 function progressStatus(value:string){
   return ({in_progress:"进行中",pending:"等待中",waiting:"等待确认",completed:"已完成",failed:"失败",cancelled:"已停止",connected:"已连接"} as Record<string,string>)[value]||value;
@@ -54,6 +54,11 @@ function executionEvents(e:Entry){
   return (e.live_execution?.events||[]).filter(event=>{
     const name=(event.name||"").replace(/[ _-]/g,"").toLowerCase();
     if(name==="usermessage")return false;
+    // Tool results belong to the full execution trace and are too noisy for
+    // the inline progress view. Keep each call as one anonymous action row so
+    // execution remains visible without exposing tool names or JSON output.
+    if(event.kind==="tool_result")return false;
+    if(event.kind==="tool_call")return {...event,kind:"action",name:"执行动作",text:"",output:"",path:""};
     const text=(event.text||event.output||"").replace(/\s+/g," ").trim();
     const state=(event.status||"").toLowerCase();
     return !(prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
