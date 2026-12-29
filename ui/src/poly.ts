@@ -34,8 +34,9 @@ function hasThread(e:Entry,room:Room){
   return !!e.native&&e.native.startsWith(e.engine+":")&&!/:poly-[a-f0-9]{32}$/.test(e.native)&&
     !room.missing?.includes(e.native)&&!!room.members?.some(m=>m.key===e.native&&!m.unavailable);
 }
-function progressLabel(kind:string){
-  return ({reasoning:"推理",action:"执行动作",file_change:"文件变更",permission:"权限请求",error:"错误",status:"状态"} as Record<string,string>)[kind]||"执行事件";
+function progressLabel(kind:string,name=""){
+  if(kind==="status"&&name==="推理")return "推理";
+  return ({action:"执行动作",file_change:"文件变更",permission:"权限请求",error:"错误",status:"状态"} as Record<string,string>)[kind]||"执行事件";
 }
 function progressStatus(value:string){
   return ({in_progress:"进行中",pending:"等待中",waiting:"等待确认",completed:"已完成",failed:"失败",cancelled:"已停止",connected:"已连接"} as Record<string,string>)[value]||value;
@@ -104,7 +105,7 @@ function runLine(e:Entry,room:Room){
           <header class="live-execution-head"><b>执行进度</b></header>
           <div class="live-events">
             ${events.map(event=>html`<article class="live-event ${event.kind}">
-              <div class="live-event-top"><span>${progressLabel(event.kind)}${event.name?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
+              <div class="live-event-top"><span>${progressLabel(event.kind,event.name)}${event.name?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
               ${progressBody(event)&&html`<pre>${progressBody(event)}</pre>`}
             </article>`)}
           </div>

@@ -377,7 +377,7 @@ class Session:
         if typ == "reasoning":
             summary=public_reasoning_summary(item)
             if summary:
-                progress.append(self.db, self.jid, source="codex", kind="reasoning",
+                progress.append(self.db, self.jid, source="codex", kind="status",
                                 name="推理", status=status, text=summary)
             return
         if typ == "commandExecution":
