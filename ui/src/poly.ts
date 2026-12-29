@@ -64,6 +64,7 @@ function executionEvents(e:Entry){
       status:results[resultIndex++]?.status||event.status,text:"",output:"",path:""}];
     const text=(event.text||event.output||"").replace(/\s+/g," ").trim();
     const state=(event.status||"").toLowerCase();
+    if(event.kind==="status"&&!text)return [];
     return prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
       ["codex","antigravity","kimicode","deepseekharness"].includes(name)&&text===prompt
       ? [] : [event];
@@ -108,7 +109,7 @@ function runLine(e:Entry,room:Room){
           <header class="live-execution-head"><b>执行进度</b></header>
           <div class="live-events">
             ${events.map(event=>html`<article class="live-event ${event.kind}">
-              <div class="live-event-top"><span>${progressLabel(event.kind,event.name)}${event.name?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
+              <div class="live-event-top"><span>${progressLabel(event.kind,event.name)}${event.name&&event.name!==progressLabel(event.kind,event.name)?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
               ${progressBody(event)&&html`<pre>${progressBody(event)}</pre>`}
             </article>`)}
           </div>
