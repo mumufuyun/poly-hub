@@ -1412,9 +1412,9 @@ dialog footer { flex-wrap: wrap; justify-content: flex-end; padding-top: 4px; }
 .live-event-top span {display:block;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .live-event-top time {margin-left:0;justify-self:end;color:var(--muted);font-size:10px;white-space:nowrap}
 .live-event pre {margin:4px 0 0;padding:6px 8px;border-radius:6px;background:var(--soft);color:var(--sub);font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;max-width:100%;box-sizing:border-box}
-.live-event.action .live-event-top {color:var(--brand)}
-.live-event.reasoning .live-event-top {color:var(--sub)}
-.live-event.permission .live-event-top,.live-event.error .live-event-top {color:var(--amber,var(--red))}
+.live-event.kind-action .live-event-top {color:var(--brand)}
+.live-event.kind-reasoning .live-event-top {color:var(--sub)}
+.live-event.kind-permission .live-event-top,.live-event.kind-error .live-event-top {color:var(--amber,var(--red))}
 .live-empty {margin:5px 0;color:var(--muted)}
 .run-line .run-toggle:focus-visible,.turn-actions .run-stop:focus-visible {
   outline:1px solid var(--sub);outline-offset:0;

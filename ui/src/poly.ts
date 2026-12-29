@@ -54,21 +54,39 @@ function executionEvents(e:Entry){
   const prompt=(e.prompt||"").replace(/\s+/g," ").trim();
   const raw=e.live_execution?.events||[];
   const results=raw.filter(event=>event.kind==="tool_result");
+  const transportMarkers=new Set(["taskstarted","taskstart","taskcomplete","taskcompleted","taskfinished","turnstarted","turncomplete","turncompleted","turnfinished","tokencount","sessionstarted","sessionupdated"]);
   let resultIndex=0;
-  return raw.flatMap(event=>{
+  let action:LiveExecutionEvent|undefined;
+  const visible:LiveExecutionEvent[]=[];
+  const appendAction=(event:LiveExecutionEvent)=>{
+    if(!action){
+      action={...event,kind:"action",name:"执行动作",status:event.status,text:"",output:"",path:""};
+      visible.push(action);
+    }
+    const result=results[resultIndex++];
+    const next=result?.status||event.status||action.status;
+    if(next)action.status=next;
+  };
+  raw.forEach(event=>{
     const name=(event.name||"").replace(/[ _-]/g,"").toLowerCase();
-    if(name==="usermessage"||event.kind==="tool_result")return [];
-    // Tool details belong to the full execution trace. Keep one anonymous
-    // action row per call and borrow the matching result status when present.
-    if(event.kind==="tool_call")return [{...event,kind:"action",name:"执行动作",
-      status:results[resultIndex++]?.status||event.status,text:"",output:"",path:""}];
     const text=(event.text||event.output||"").replace(/\s+/g," ").trim();
+    const textName=text.replace(/[ _-]/g,"").toLowerCase();
+    if(name==="usermessage"||event.kind==="tool_result")return;
+    // Tool details belong to the full execution trace. Collapse the whole
+    // tool phase into one public action row instead of repeating an anonymous
+    // row for every underlying call.
+    if(event.kind==="tool_call"){appendAction(event);return;}
+    // Transport lifecycle markers are useful to the backend, but carry no
+    // user-facing progress. They should never become visible timeline rows.
+    if(event.kind==="status"&&(transportMarkers.has(name)||transportMarkers.has(textName)))return;
     const state=(event.status||"").toLowerCase();
-    if(event.kind==="status"&&!text)return [];
-    return prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
+    if(event.kind==="status"&&!text)return;
+    if(prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
       ["codex","antigravity","kimicode","deepseekharness"].includes(name)&&text===prompt
-      ? [] : [event];
+      )return;
+    visible.push(event);
   });
+  return visible;
 }
 function runStateCaption(state:string){
   return ({queued:"已提交",running:"执行中",waiting:"等待确认",done:"已完成",completed:"已完成",failed:"执行失败",cancelled:"已停止"} as Record<string,string>)[state]||"执行中";
@@ -108,7 +126,7 @@ function runLine(e:Entry,room:Room){
         ${events.length&&html`<section class="live-execution" aria-label="执行进度">
           <header class="live-execution-head"><b>执行进度</b></header>
           <div class="live-events">
-            ${events.map(event=>html`<article class="live-event ${event.kind}">
+            ${events.map(event=>html`<article class="live-event kind-${event.kind}">
               <div class="live-event-top"><span>${progressLabel(event.kind,event.name)}${event.name&&event.name!==progressLabel(event.kind,event.name)?` · ${event.name}`:""}${event.status?` · ${progressStatus(event.status)}`:""}</span><time>${progressTime(event.at)}</time></div>
               ${progressBody(event)&&html`<pre>${progressBody(event)}</pre>`}
             </article>`)}
