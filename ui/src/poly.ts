@@ -52,18 +52,21 @@ function executionEvents(e:Entry){
   // The server filters these markers. Keep a defensive UI filter so an older
   // snapshot cannot expose the transport's userMessage or echo the prompt.
   const prompt=(e.prompt||"").replace(/\s+/g," ").trim();
-  return (e.live_execution?.events||[]).filter(event=>{
+  const raw=e.live_execution?.events||[];
+  const results=raw.filter(event=>event.kind==="tool_result");
+  let resultIndex=0;
+  return raw.flatMap(event=>{
     const name=(event.name||"").replace(/[ _-]/g,"").toLowerCase();
-    if(name==="usermessage")return false;
-    // Tool results belong to the full execution trace and are too noisy for
-    // the inline progress view. Keep each call as one anonymous action row so
-    // execution remains visible without exposing tool names or JSON output.
-    if(event.kind==="tool_result")return false;
-    if(event.kind==="tool_call")return {...event,kind:"action",name:"执行动作",text:"",output:"",path:""};
+    if(name==="usermessage"||event.kind==="tool_result")return [];
+    // Tool details belong to the full execution trace. Keep one anonymous
+    // action row per call and borrow the matching result status when present.
+    if(event.kind==="tool_call")return [{...event,kind:"action",name:"执行动作",
+      status:results[resultIndex++]?.status||event.status,text:"",output:"",path:""}];
     const text=(event.text||event.output||"").replace(/\s+/g," ").trim();
     const state=(event.status||"").toLowerCase();
-    return !(prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
-      ["codex","antigravity","kimicode","deepseekharness"].includes(name)&&text===prompt);
+    return prompt&&event.kind==="status"&&["completed","done"].includes(state)&&
+      ["codex","antigravity","kimicode","deepseekharness"].includes(name)&&text===prompt
+      ? [] : [event];
   });
 }
 function runStateCaption(state:string){
